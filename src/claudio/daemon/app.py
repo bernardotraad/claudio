@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from claudio import __version__, config
-from claudio.daemon.chat import ChatSession
+from claudio.daemon.chat import ChatSession, providers_status, save_keys
 from claudio.daemon.premiere_hub import PremiereHub
 from claudio.dsp import autocut, cleanup, multicam, qc, sfx, stereo
 from claudio.knowledge import recipes
@@ -44,8 +44,15 @@ class SearchBody(BaseModel):
 
 class ChatSendBody(BaseModel):
     text: str
+    provider: str | None = None
     model: str | None = None
     job_root: str | None = None
+
+
+class KeysBody(BaseModel):
+    gemini_api_key: str | None = None
+    openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
 
 
 def create_app() -> FastAPI:
@@ -71,7 +78,17 @@ def create_app() -> FastAPI:
             "profile": config.load_profile().model_dump(),
             "recipes": recipes.listing(),
             "artifacts": hub.artifacts[-20:],
+            "providers": await asyncio.to_thread(providers_status),
         }
+
+    @app.get("/api/providers")
+    async def api_providers() -> dict[str, Any]:
+        return await asyncio.to_thread(providers_status)
+
+    @app.post("/api/providers/keys")
+    async def api_save_keys(body: KeysBody) -> dict[str, Any]:
+        saved = save_keys(body.model_dump(exclude_unset=True))
+        return {"ok": True, "keys_set": saved, **(await asyncio.to_thread(providers_status))}
 
     @app.websocket("/ws/premiere")
     async def ws_premiere(ws: WebSocket) -> None:
@@ -110,11 +127,12 @@ def create_app() -> FastAPI:
         if body.kind == "visual":
             hits = await asyncio.to_thread(clip_search.search_visual, store, body.query, body.limit)
             return {"query": body.query, "visual": hits}
-        return {
-            "query": body.query,
-            "speech": store.search_speech(body.query, limit=body.limit),
-            "logs": store.search_logs(body.query, limit=body.limit),
-        }
+        out: dict[str, Any] = {"query": body.query}
+        if body.kind in ("all", "speech"):
+            out["speech"] = store.search_speech(body.query, limit=body.limit)
+        if body.kind in ("all", "logs"):
+            out["logs"] = store.search_logs(body.query, limit=body.limit)
+        return out
 
     @app.post("/api/actions/{action}")
     async def api_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -296,7 +314,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/chat/send")
     async def chat_send(body: ChatSendBody) -> dict[str, Any]:
-        return await chat.send(body.text, model=body.model, job_root=body.job_root)
+        return await chat.send(body.text, provider=body.provider, model=body.model, job_root=body.job_root)
 
     @app.post("/api/chat/reset")
     async def chat_reset() -> dict[str, Any]:

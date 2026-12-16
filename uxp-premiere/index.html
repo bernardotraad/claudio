@@ -6,68 +6,197 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="stripe"></div>
+  <!-- Compact 2-line NLE Slate Header -->
   <header class="slate">
-    <span id="conn-dot" class="dot off" title="Status do daemon"></span>
-    <span id="slate-proj" class="proj">sem projeto</span>
-    <span id="slate-seq" class="seq">—</span>
-    <span id="slate-tc" class="tc">0.0s</span>
+    <div class="slate-row">
+      <div class="slate-proj-wrap">
+        <span id="conn-dot" class="dot off" title="Conexão com daemon Cláudio v2"></span>
+        <span id="slate-proj" class="proj">Sem projeto aberto</span>
+      </div>
+      <div id="gpu-badge" class="gpu-tag" title="Status do desktop RTX 3060 (Ollama)">
+        <span id="gpu-dot" class="dot off"></span>
+        <span id="gpu-label">3060</span>
+      </div>
+    </div>
+    <div class="slate-row slate-sub">
+      <span id="slate-seq" class="seq">Nenhuma sequência ativa</span>
+      <span id="slate-tc" class="tc">00:00:00</span>
+    </div>
   </header>
 
-  <section class="bin-header" id="bin-toggle">
-    <span>AÇÕES RÁPIDAS (● sem IA)</span>
-    <div class="bin-controls">
-      <select id="model-select" class="select">
-        <option value="haiku">Haiku</option>
-        <option value="sonnet" selected>Sonnet</option>
-        <option value="opus">Opus</option>
-      </select>
-      <button id="btn-reset" class="chip" title="Nova conversa">＋</button>
-    </div>
-  </section>
+  <!-- Primary Navigation Tabs (UXP-safe flat controls, no native button pills) -->
+  <nav class="tabs" role="tablist">
+    <div class="tab active" data-tab="chat" role="tab" tabindex="0">Chat</div>
+    <div class="tab" data-tab="flow" role="tab" tabindex="0">Fluxo</div>
+    <div class="tab" data-tab="search" role="tab" tabindex="0">Buscar</div>
+    <div class="tab tab-right" data-tab="providers" role="tab" tabindex="0" title="Provedores de IA">Provedores</div>
+  </nav>
 
-  <section id="action-bin" class="action-bin">
-    <div class="group">
-      <span class="glabel g-prep">PREPARAR</span>
-      <button class="chip green" data-local="index">01 Analisar ●</button>
-      <button class="chip green" data-local="describe">02 Decupar 3060 ●</button>
-      <button class="chip green" data-local="stereo">03 Estéreo ●</button>
-      <button class="chip" data-prompt="multicam">04 Multicam</button>
-    </div>
-    <div class="group">
-      <span class="glabel g-edit">MONTAR</span>
-      <button class="chip" data-prompt="recipe">05 Receita (3 etapas)</button>
-      <button class="chip green" data-local="clean_speech">06 Limpar falas ●</button>
-      <button class="chip green" data-local="sfx">07 SFX ●</button>
-      <button class="chip green" data-local="flatten">08 Desaninhar ●</button>
-      <button class="chip" data-prompt="trilha">09 Trilha</button>
-    </div>
-    <div class="group">
-      <span class="glabel g-cap">LEGENDAR &amp; ENTREGAR</span>
-      <button class="chip green" data-local="captions_srt">10 SRT ●</button>
-      <button class="chip" data-prompt="captions_overlay">11 Overlay</button>
-      <button class="chip green" data-local="qc">12 QC ●</button>
-    </div>
-  </section>
-
-  <section class="search-bar">
-    <input id="search-input" type="text" placeholder="Buscar na fala, notas ou imagem (sem IA)…" />
-    <button id="btn-search" class="chip">Buscar</button>
-  </section>
-  <div id="search-results" class="search-results"></div>
-
+  <!-- Live Progress Strip (shown only while a local/VLM job runs) -->
   <div id="progress-wrap" class="progress" style="display:none">
-    <div id="progress-fill" class="fill"></div>
-    <div id="progress-text" class="ptext"></div>
+    <div id="progress-fill" class="progress-fill"></div>
+    <div id="progress-text" class="progress-text"></div>
   </div>
 
-  <main id="chat-log" class="chat-log"></main>
+  <!-- TAB 1: CHAT (full panel height) -->
+  <main id="view-chat" class="view active">
+    <div id="chat-log" class="chat-log">
+      <div class="empty-state" id="chat-empty">
+        <div class="empty-title">Cláudio v2 pronto</div>
+        <div class="empty-desc">Use a aba <strong>Fluxo</strong> para preparar/decupar sem crédito de IA ou peça uma escaleta, corte, legenda ou QC abaixo.</div>
+      </div>
+    </div>
+  </main>
 
+  <!-- TAB 2: FLUXO (3-stage v2 workflow, flat 2-column NLE tiles) -->
+  <section id="view-flow" class="view">
+    <div class="flow-scroll">
+      <div class="flow-section">
+        <div class="flow-head">
+          <span class="flow-title">1 · PREPARAR</span>
+          <span class="flow-hint">ponto verde = local, sem crédito</span>
+        </div>
+        <div class="flow-grid">
+          <div class="tile" data-local="index" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Analisar brutos</span><span class="dot on"></span></div>
+            <div class="tile-sub">Indexa áudio, fala e quadros no job.db</div>
+          </div>
+          <div class="tile" data-local="describe" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Decupar 3060</span><span class="dot on"></span></div>
+            <div class="tile-sub">Grade 2×2 no gemma4:12b (WoL)</div>
+          </div>
+          <div class="tile" data-local="stereo" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Estéreo</span><span class="dot on"></span></div>
+            <div class="tile-sub">Corrige lapela de 1 lado (dual mono)</div>
+          </div>
+          <div class="tile" data-prompt="multicam" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Sync Multicam</span></div>
+            <div class="tile-sub">Croma + ataques + drift + labels</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flow-section">
+        <div class="flow-head">
+          <span class="flow-title">2 · MONTAR</span>
+          <span class="flow-hint">selects → escaleta → rough cut</span>
+        </div>
+        <div class="flow-grid">
+          <div class="tile tile-wide" data-prompt="recipe" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Montar com receita (3 etapas)</span></div>
+            <div class="tile-sub">Selects limpos → Escaleta aprovada → Rough Cut com J/L-cut e alternativas</div>
+          </div>
+          <div class="tile" data-local="clean_speech" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Limpar falas</span><span class="dot on"></span></div>
+            <div class="tile-sub">Pausas, retakes e crossfades</div>
+          </div>
+          <div class="tile" data-local="sfx" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">SFX nos cortes</span><span class="dot on"></span></div>
+            <div class="tile-sub">Whooshes e acentos em trilha nova</div>
+          </div>
+          <div class="tile" data-local="flatten" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Desaninhar</span><span class="dot on"></span></div>
+            <div class="tile-sub">Troca nested sequences pelos clipes</div>
+          </div>
+          <div class="tile" data-prompt="trilha" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Trilha e ducking</span></div>
+            <div class="tile-sub">Batida + keyframes sob a fala</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flow-section">
+        <div class="flow-head">
+          <span class="flow-title">3 · LEGENDAR E ENTREGAR</span>
+        </div>
+        <div class="flow-grid">
+          <div class="tile" data-local="captions_srt" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Gerar SRT</span><span class="dot on"></span></div>
+            <div class="tile-sub">Legenda sincronizada para C1</div>
+          </div>
+          <div class="tile" data-prompt="captions_overlay" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Overlay / MOGRT</span></div>
+            <div class="tile-sub">Preview de estilos + alpha ou editável</div>
+          </div>
+          <div class="tile tile-wide" data-local="qc" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">QC antes de exportar</span><span class="dot on"></span></div>
+            <div class="tile-sub">Loudness, voz abafada, foco, choque de movimento e gramática de corte</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: BUSCAR (SQLite FTS5 + VLM logs + CLIP visual search) -->
+  <section id="view-search" class="view">
+    <div class="search-panel">
+      <div class="seg-row" id="search-kinds">
+        <div class="seg active" data-kind="all" role="button" tabindex="0">Tudo</div>
+        <div class="seg" data-kind="speech" role="button" tabindex="0">Fala</div>
+        <div class="seg" data-kind="logs" role="button" tabindex="0">Notas 3060</div>
+        <div class="seg" data-kind="visual" role="button" tabindex="0">Imagem (CLIP)</div>
+      </div>
+      <div class="search-form">
+        <input id="search-input" class="field" type="text" placeholder="Ex.: apartamento, mãos no violão, praia…" />
+        <div id="btn-search" class="btn primary" role="button" tabindex="0">Buscar</div>
+      </div>
+      <div id="search-results" class="search-results">
+        <div class="empty-desc">Clique em qualquer resultado para abrir direto no Source Monitor com In/Out marcados.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: PROVEDORES (Login via CLI sem API key + fallback opcional de chaves) -->
+  <section id="view-providers" class="view">
+    <div class="flow-scroll">
+      <div class="flow-head">
+        <span class="flow-title">PROVEDORES DE IA (SEM CHAVE VIA LOGIN)</span>
+        <div id="btn-refresh-prov" class="btn subtle" role="button" tabindex="0">Atualizar</div>
+      </div>
+      <div id="provider-list" class="prov-list"></div>
+
+      <div class="flow-section" style="margin-top: 14px;">
+        <div class="flow-head">
+          <span class="flow-title">CHAVES DE API (OPCIONAL)</span>
+          <span class="flow-hint">salvas só em ~/.config/claudio/keys.json</span>
+        </div>
+        <div class="keys-form">
+          <label class="klabel">Gemini API Key (opcional se usar gemini CLI)</label>
+          <input id="key-gemini" class="field" type="password" placeholder="AIza…" />
+          <label class="klabel">OpenAI API Key (opcional se usar codex CLI)</label>
+          <input id="key-openai" class="field" type="password" placeholder="sk-…" />
+          <label class="klabel">Anthropic API Key (opcional se usar claude CLI)</label>
+          <input id="key-anthropic" class="field" type="password" placeholder="sk-ant-…" />
+          <div class="keys-actions">
+            <span id="keys-status" class="flow-hint"></span>
+            <div id="btn-save-keys" class="btn primary" role="button" tabindex="0">Salvar chaves</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Fixed Bottom Composer -->
   <footer class="composer">
-    <textarea id="chat-input" rows="2" placeholder="Peça um corte, legenda, QC… (⌘/Ctrl+Enter)"></textarea>
-    <div class="composer-actions">
-      <button id="btn-stop" class="chip">Parar</button>
-      <button id="btn-send" class="chip primary">Enviar</button>
+    <div class="composer-top">
+      <div class="pickers">
+        <select id="provider-select" class="select" title="Provedor de IA">
+          <option value="claude">Claude</option>
+          <option value="gemini">Gemini</option>
+          <option value="openai">ChatGPT</option>
+          <option value="ollama">Ollama 3060</option>
+        </select>
+        <select id="model-select" class="select" title="Modelo"></select>
+      </div>
+      <div id="btn-reset" class="btn subtle" role="button" tabindex="0" title="Nova conversa">Nova</div>
+    </div>
+    <textarea id="chat-input" class="composer-input" rows="2" placeholder="Peça uma escaleta, corte, legenda ou QC…"></textarea>
+    <div class="composer-foot">
+      <span class="shortcut-hint">⌘↵ enviar</span>
+      <div class="composer-btns">
+        <div id="btn-stop" class="btn subtle" role="button" tabindex="0">Parar</div>
+        <div id="btn-send" class="btn primary" role="button" tabindex="0">Enviar</div>
+      </div>
     </div>
   </footer>
 

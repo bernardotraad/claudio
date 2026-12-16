@@ -1,11 +1,13 @@
-"""claudio.daemon.chat — Chat orchestrator for the UXP panel with typed artifacts (zero regex on Markdown).
+"""claudio.daemon.chat — Multi-provider chat orchestrator for the UXP panel with typed artifacts.
 
-Default backend: Claude Code CLI (`claude -p --output-format stream-json --strict-mcp-config <only claudio-v2>`)
-so Bernardo reuses his existing /login subscription with ~4k tool tokens instead of ~120k.
-Optional backend: direct Anthropic Python SDK when CLAUDIO_CHAT_BACKEND=anthropic.
+Supports 4 providers selectable directly in the Premiere Pro panel, ALL sharing the exact same 16 tools:
+  1. claude  — Claude Code CLI (/login, zero extra API key) or Anthropic API fallback
+  2. gemini  — Gemini CLI if installed, else Google Gemini REST API (function calling + images)
+  3. openai  — Codex CLI if installed, else OpenAI Chat Completions API (function calling + images)
+  4. ollama  — Local RTX 3060 Ollama (`gemma4:12b`, `qwen3.5:9b`) with native tool calling (zero credits!)
 
-Crucially, artifacts (sequence XMLs, alpha MOV overlays, SRTs, MOGRT plans, ducking plans) are
-captured structurally from tool_result JSON payloads and pushed as typed WebSocket events!
+API keys (when using direct APIs) live in `~/.config/claudio/keys.json` (mode 0600, never in repo or vault)
+or standard env vars (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
 """
 from __future__ import annotations
 
@@ -17,26 +19,150 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from claudio import config
+from claudio.daemon import tools_bridge
 from claudio.daemon.premiere_hub import PremiereHub
+from claudio.extras import ollama_wol
+
+KEYS_PATH = config.CONFIG_DIR / "keys.json"
+
+PROVIDER_MODELS: dict[str, list[dict[str, str]]] = {
+    "claude": [
+        {"id": "sonnet", "label": "Sonnet (padrão)"},
+        {"id": "opus", "label": "Opus (máximo)"},
+        {"id": "haiku", "label": "Haiku (rápido)"},
+    ],
+    "gemini": [
+        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+    ],
+    "openai": [
+        {"id": "gpt-4.1", "label": "GPT-4.1"},
+        {"id": "gpt-4o", "label": "GPT-4o"},
+        {"id": "o4-mini", "label": "o4-mini"},
+    ],
+    "ollama": [
+        {"id": "gemma4:12b", "label": "gemma4:12b (3060)"},
+        {"id": "qwen3.5:9b", "label": "qwen3.5:9b (3060)"},
+        {"id": "qwen3-vl:8b-instruct", "label": "qwen3-vl:8b (leve)"},
+    ],
+}
 
 
-def _find_claude_exe() -> str:
-    for cand in (
-        config.env("CLAUDE"),
-        os.path.expanduser("~/.local/bin/claude"),
-        os.path.expanduser("~/.local/bin/claude.exe"),
-        "/opt/homebrew/bin/claude",
-        "/usr/local/bin/claude",
-        shutil.which("claude"),
-    ):
+def load_keys() -> dict[str, str]:
+    try:
+        if KEYS_PATH.is_file():
+            d = json.loads(KEYS_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {str(k): str(v) for k, v in d.items() if v}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_keys(updates: dict[str, str | None]) -> dict[str, bool]:
+    cur = load_keys()
+    for k, v in updates.items():
+        if k not in ("gemini_api_key", "openai_api_key", "anthropic_api_key"):
+            continue
+        if v is None or not str(v).strip():
+            cur.pop(k, None)
+        else:
+            cur[k] = str(v).strip()
+    KEYS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = KEYS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, KEYS_PATH)
+    return {k: bool(cur.get(k)) for k in ("gemini_api_key", "openai_api_key", "anthropic_api_key")}
+
+
+def get_api_key(name: str, *env_names: str) -> str | None:
+    for e in env_names:
+        v = os.environ.get(e)
+        if v and v.strip():
+            return v.strip()
+    return load_keys().get(name)
+
+
+def _find_cli(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
+    for cand in (*extra_paths, f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", os.path.expanduser(f"~/.local/bin/{name}"), shutil.which(name)):
         if cand and os.path.isfile(str(cand)):
             return str(cand)
-    return "claude"
+    return None
+
+
+def _find_claude_exe() -> str | None:
+    env_c = config.env("CLAUDE")
+    return _find_cli("claude", (str(env_c),) if env_c else ())
+
+
+def providers_status() -> dict[str, Any]:
+    """Live availability of all 4 providers (never exposes raw API keys)."""
+    claude_cli = _find_claude_exe()
+    anth_key = bool(get_api_key("anthropic_api_key", "ANTHROPIC_API_KEY"))
+    gem_cli = _find_cli("gemini")
+    gem_key = bool(get_api_key("gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"))
+    codex_cli = _find_cli("codex")
+    oai_key = bool(get_api_key("openai_api_key", "OPENAI_API_KEY"))
+    ol_url = ollama_wol.ollama_url()
+    ol_alive = ollama_wol.is_alive(timeout=1.5) if ol_url else False
+
+    return {
+        "providers": [
+            {
+                "id": "claude",
+                "label": "Claude",
+                "ready": bool(claude_cli or anth_key),
+                "auth": "login" if claude_cli else ("api_key" if anth_key else "missing"),
+                "mode": "Claude Code (/login)" if claude_cli else ("Anthropic API" if anth_key else "instale claude CLI"),
+                "install_hint": "claude /login",
+                "models": PROVIDER_MODELS["claude"],
+            },
+            {
+                "id": "gemini",
+                "label": "Gemini",
+                "ready": bool(gem_cli or gem_key),
+                "auth": "login" if gem_cli else ("api_key" if gem_key else "missing"),
+                "mode": "Gemini CLI (conta Google)" if gem_cli else ("Gemini API" if gem_key else "sem CLI (npm i -g @google/gemini-cli)"),
+                "install_hint": "npm i -g @google/gemini-cli && gemini",
+                "models": PROVIDER_MODELS["gemini"],
+            },
+            {
+                "id": "openai",
+                "label": "ChatGPT",
+                "ready": bool(codex_cli or oai_key),
+                "auth": "login" if codex_cli else ("api_key" if oai_key else "missing"),
+                "mode": "Codex CLI (conta ChatGPT)" if codex_cli else ("OpenAI API" if oai_key else "sem CLI (npm i -g @openai/codex)"),
+                "install_hint": "npm i -g @openai/codex && codex login",
+                "models": PROVIDER_MODELS["openai"],
+            },
+            {
+                "id": "ollama",
+                "label": "Ollama 3060",
+                "ready": bool(ol_url),
+                "alive": ol_alive,
+                "auth": "local",
+                "mode": "RTX 3060 online" if ol_alive else ("RTX 3060 dormindo (WoL)" if ol_url else "sem Ollama"),
+                "install_hint": "Tailscale + Ollama",
+                "models": PROVIDER_MODELS["ollama"],
+            },
+        ],
+        "keys_set": {
+            "gemini_api_key": gem_key,
+            "openai_api_key": oai_key,
+            "anthropic_api_key": anth_key,
+        },
+        "ollama_alive": ol_alive,
+    }
 
 
 def _write_lean_mcp_config() -> Path:
-    """Create a strict MCP config loading ONLY claudio-v2 (never the 445-tool premiere-pro-mcp)."""
     exe = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), "claudio-mcp")
     cfg = {"mcpServers": {"claudio": {"command": exe, "args": []}}}
     p = Path(tempfile.gettempdir()) / "claudio-v2-panel-mcp.json"
@@ -45,7 +171,6 @@ def _write_lean_mcp_config() -> Path:
 
 
 def _extract_typed_artifacts(tool_result_content: Any) -> list[dict[str, Any]]:
-    """Extract structured `artifact` objects directly from tool JSON outputs (zero regex)."""
     found: list[dict[str, Any]] = []
     items = tool_result_content if isinstance(tool_result_content, list) else [tool_result_content]
     for item in items:
@@ -68,8 +193,10 @@ class ChatSession:
     def __init__(self, hub: PremiereHub) -> None:
         self.hub = hub
         self.session_id: str | None = None
+        self.provider: str = str(config.env("CHAT_PROVIDER", "claude"))
         self.model: str = str(config.env("CHAT_MODEL", "sonnet"))
         self._proc: asyncio.subprocess.Process | None = None
+        self._cancel_event: asyncio.Event | None = None
         self.history: list[dict[str, Any]] = []
 
     def reset(self) -> None:
@@ -77,12 +204,13 @@ class ChatSession:
         self.history.clear()
 
     async def stop(self) -> None:
+        if self._cancel_event:
+            self._cancel_event.set()
         if self._proc and self._proc.returncode is None:
             self._proc.terminate()
             await self.hub.broadcast_panel({"type": "chat_meta", "text": "parado pelo editor"})
 
     def _compact_context(self) -> str:
-        """Compact 4-line live state header (never a 15-rule essay repeated every turn)."""
         st = self.hub.state
         proj = st.get("project") or "-"
         seq = st.get("sequence") or "-"
@@ -91,24 +219,65 @@ class ChatSession:
         sel = len(st.get("selection") or [])
         return f"[Premiere ao vivo] projeto={proj} | seq={seq} ({sz}) | playhead={ph} | sel={sel}\n"
 
-    async def send(self, text: str, model: str | None = None, job_root: str | None = None) -> dict[str, Any]:
+    async def _run_tool_and_emit(self, name: str, args: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
+        short = name.replace("mcp__claudio__", "")
+        await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": short})
+        out_txt, artifacts, images = await asyncio.to_thread(tools_bridge.execute_tool, short, args)
+        for art in artifacts:
+            await self.hub.emit_artifact(art)
+        for img in images:
+            await self.hub.broadcast_panel({"type": "chat_image", "media_type": img["media_type"], "data": img["data"]})
+        await self.hub.broadcast_panel({"type": "chat_tool_done"})
+        return out_txt, images
+
+    async def send(
+        self,
+        text: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        job_root: str | None = None,
+    ) -> dict[str, Any]:
         if self._proc and self._proc.returncode is None:
             return {"ok": False, "error": "Já existe uma resposta em andamento."}
-        mdl = model or self.model
-        self.model = mdl
+        prov = (provider or self.provider or "claude").strip().lower()
+        mdl = model or self.model or PROVIDER_MODELS.get(prov, [{"id": "sonnet"}])[0]["id"]
+        self.provider, self.model = prov, mdl
+        self._cancel_event = asyncio.Event()
         self.history.append({"role": "user", "text": text})
         await self.hub.broadcast_panel({"type": "chat_user", "text": text})
 
-        backend = str(config.env("CHAT_BACKEND", "claude_code")).strip().lower()
-        if backend == "anthropic":
-            return await self._send_anthropic(text, mdl)
-        return await self._send_claude_code(text, mdl, job_root)
+        try:
+            if prov == "gemini":
+                if _find_cli("gemini"):
+                    return await self._send_gemini_cli(text, mdl, job_root)
+                return await self._send_gemini(text, mdl)
+            if prov == "openai":
+                if _find_cli("codex"):
+                    return await self._send_codex_cli(text, mdl, job_root)
+                return await self._send_openai(text, mdl)
+            if prov == "ollama":
+                return await self._send_ollama(text, mdl)
+            # claude (default)
+            backend = str(config.env("CHAT_BACKEND", "claude_code")).strip().lower()
+            if backend == "anthropic" or not _find_claude_exe():
+                return await self._send_anthropic(text, mdl)
+            return await self._send_claude_code(text, mdl, job_root)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            await self.hub.broadcast_panel({"type": "chat_assistant", "text": f"Erro ({prov}/{mdl}): {err}"})
+            await self.hub.broadcast_panel({"type": "chat_done", "is_error": True})
+            return {"ok": False, "error": err}
+        finally:
+            self._cancel_event = None
+
+    # ── 1. Claude Code CLI (/login) ──
 
     async def _send_claude_code(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
         mcp_cfg = _write_lean_mcp_config()
+        exe = _find_claude_exe() or "claude"
         args = [
-            _find_claude_exe(),
-            "-p",
+            exe, "-p",
             "--output-format", "stream-json",
             "--verbose",
             "--model", model,
@@ -187,17 +356,325 @@ class ChatSession:
             self.history.append({"role": "assistant", "text": full_reply})
         return {"ok": rc == 0, "reply": full_reply, "session_id": self.session_id, "cost_usd": cost_usd}
 
+    # ── 2a. Google Gemini CLI (conta Google / OAuth — sem API key!) ──
+
+    async def _send_gemini_cli(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
+        exe = _find_cli("gemini") or "gemini"
+        mcp_exe = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), "claudio-mcp")
+        cwd = config.local_path(job_root) if job_root else (
+            str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else tempfile.gettempdir()
+        )
+        # Ensure workspace .gemini/settings.json registers only our lean `claudio` MCP server
+        gem_dir = Path(cwd) / ".gemini" if os.path.isdir(cwd) else (Path(tempfile.gettempdir()) / "claudio-gemini" / ".gemini")
+        gem_dir.mkdir(parents=True, exist_ok=True)
+        gsettings = gem_dir / "settings.json"
+        cur_cfg: dict[str, Any] = {}
+        if gsettings.is_file():
+            try:
+                cur_cfg = json.loads(gsettings.read_text(encoding="utf-8"))
+            except ValueError:
+                cur_cfg = {}
+        servers = dict(cur_cfg.get("mcpServers") or {})
+        servers["claudio"] = {"command": mcp_exe, "args": []}
+        cur_cfg["mcpServers"] = servers
+        gsettings.write_text(json.dumps(cur_cfg, indent=2), encoding="utf-8")
+
+        prompt = self._compact_context() + text
+        args = [exe, "-p", prompt, "--output-format", "stream-json", "--model", model, "--yolo"]
+        self._proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(gem_dir.parent),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert self._proc.stdout
+        reply_chunks: list[str] = []
+        async for raw_line in self._proc.stdout:
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            etype = str(ev.get("type") or "").lower()
+            if etype in ("message", "assistant", "content") and ev.get("role", "assistant") != "user":
+                txt = ev.get("content") or ev.get("text") or ""
+                if isinstance(txt, str) and txt:
+                    reply_chunks.append(txt)
+                    await self.hub.broadcast_panel({"type": "chat_assistant", "text": txt})
+            elif etype in ("tool_use", "tool_call"):
+                tname = str(ev.get("tool_name") or ev.get("name") or "").replace("claudio__", "")
+                await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": tname})
+            elif etype == "tool_result":
+                for art in _extract_typed_artifacts(ev.get("output") or ev.get("content")):
+                    await self.hub.emit_artifact(art)
+                await self.hub.broadcast_panel({"type": "chat_tool_done"})
+
+        rc = await self._proc.wait()
+        self._proc = None
+        full_reply = "".join(reply_chunks).strip()
+        if full_reply:
+            self.history.append({"role": "assistant", "text": full_reply})
+        await self.hub.broadcast_panel({"type": "chat_done", "is_error": rc != 0})
+        return {"ok": rc == 0, "reply": full_reply, "provider": "gemini", "model": model}
+
+    # ── 2b. Google Gemini API (fallback se preferir GEMINI_API_KEY) ──
+
+    async def _send_gemini(self, text: str, model: str) -> dict[str, Any]:
+        key = get_api_key("gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+        if not key:
+            raise RuntimeError(
+                "Gemini CLI não instalado (sem API key: rode `npm i -g @google/gemini-cli && gemini` para logar com sua conta Google) "
+                "e GEMINI_API_KEY não configurada."
+            )
+        contents: list[dict[str, Any]] = []
+        for h in self.history[-16:]:
+            role = "model" if h["role"] == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": h["text"]}]})
+        tools = tools_bridge.gemini_tools()
+        sys_txt = tools_bridge.system_prompt(self._compact_context())
+
+        reply_parts: list[str] = []
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            for _step in range(10):
+                if self._cancel_event and self._cancel_event.is_set():
+                    break
+                r = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": key},
+                    json={
+                        "systemInstruction": {"parts": [{"text": sys_txt}]},
+                        "contents": contents,
+                        "tools": tools,
+                    },
+                )
+                if r.status_code != 200:
+                    raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:300]}")
+                data = r.json()
+                parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                contents.append({"role": "model", "parts": parts})
+
+                fcalls = [p["functionCall"] for p in parts if "functionCall" in p]
+                for p in parts:
+                    if p.get("text"):
+                        reply_parts.append(p["text"])
+                        await self.hub.broadcast_panel({"type": "chat_assistant", "text": p["text"]})
+                if not fcalls:
+                    break
+
+                resp_parts: list[dict[str, Any]] = []
+                for fc in fcalls:
+                    out_txt, imgs = await self._run_tool_and_emit(fc["name"], fc.get("args") or {})
+                    resp_parts.append({"functionResponse": {"name": fc["name"], "response": {"result": out_txt}}})
+                    for im in imgs:
+                        resp_parts.append({"inlineData": {"mimeType": im["media_type"], "data": im["data"]}})
+                contents.append({"role": "user", "parts": resp_parts})
+
+        full_reply = "\n".join(reply_parts)
+        if full_reply:
+            self.history.append({"role": "assistant", "text": full_reply})
+        await self.hub.broadcast_panel({"type": "chat_done", "is_error": False})
+        return {"ok": True, "reply": full_reply, "provider": "gemini", "model": model}
+
+    # ── 3a. OpenAI Codex CLI (conta ChatGPT Plus/Pro — sem API key!) ──
+
+    async def _send_codex_cli(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
+        exe = _find_cli("codex") or "codex"
+        mcp_exe = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), "claudio-mcp")
+        cwd = config.local_path(job_root) if job_root else (
+            str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else os.path.expanduser("~")
+        )
+        prompt = self._compact_context() + text
+        args = [
+            exe, "exec",
+            "--json",
+            "-m", model,
+            "-c", f'mcp_servers.claudio.command="{mcp_exe}"',
+            prompt,
+        ]
+        self._proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=cwd if os.path.isdir(cwd) else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert self._proc.stdout
+        reply_chunks: list[str] = []
+        async for raw_line in self._proc.stdout:
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            itype = str(item.get("type") or ev.get("type") or "").lower()
+            if itype in ("agent_message", "assistant_message", "message") and (item.get("text") or ev.get("text")):
+                txt = str(item.get("text") or ev.get("text"))
+                reply_chunks.append(txt)
+                await self.hub.broadcast_panel({"type": "chat_assistant", "text": txt})
+            elif "mcp" in itype or "tool" in itype:
+                tname = str(item.get("tool") or item.get("name") or ev.get("name") or "").replace("mcp__claudio__", "")
+                if tname and ev.get("type", "").endswith("started"):
+                    await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": tname})
+                res_payload = item.get("result") or item.get("output") or ev.get("result")
+                if res_payload:
+                    for art in _extract_typed_artifacts(res_payload):
+                        await self.hub.emit_artifact(art)
+                    await self.hub.broadcast_panel({"type": "chat_tool_done"})
+
+        rc = await self._proc.wait()
+        self._proc = None
+        full_reply = "\n".join(reply_chunks).strip()
+        if full_reply:
+            self.history.append({"role": "assistant", "text": full_reply})
+        await self.hub.broadcast_panel({"type": "chat_done", "is_error": rc != 0})
+        return {"ok": rc == 0, "reply": full_reply, "provider": "openai", "model": model}
+
+    # ── 3b. OpenAI / ChatGPT API (fallback se preferir OPENAI_API_KEY) ──
+
+    async def _send_openai(self, text: str, model: str) -> dict[str, Any]:
+        key = get_api_key("openai_api_key", "OPENAI_API_KEY")
+        if not key:
+            raise RuntimeError(
+                "Codex CLI não instalado (sem API key: rode `npm i -g @openai/codex && codex login` para logar com sua conta ChatGPT) "
+                "e OPENAI_API_KEY não configurada."
+            )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": tools_bridge.system_prompt(self._compact_context())},
+            *[{"role": m["role"], "content": m["text"]} for m in self.history[-16:]],
+        ]
+        tools = tools_bridge.openai_tools()
+        reply_parts: list[str] = []
+
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            for _step in range(10):
+                if self._cancel_event and self._cancel_event.is_set():
+                    break
+                r = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": model, "messages": messages, "tools": tools},
+                )
+                if r.status_code != 200:
+                    raise RuntimeError(f"OpenAI HTTP {r.status_code}: {r.text[:300]}")
+                msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+                messages.append(msg)
+                if msg.get("content"):
+                    reply_parts.append(msg["content"])
+                    await self.hub.broadcast_panel({"type": "chat_assistant", "text": msg["content"]})
+                tcalls = msg.get("tool_calls") or []
+                if not tcalls:
+                    break
+                extra_imgs: list[dict[str, Any]] = []
+                for tc in tcalls:
+                    fn = tc.get("function") or {}
+                    try:
+                        fargs = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        fargs = {}
+                    out_txt, imgs = await self._run_tool_and_emit(fn.get("name", ""), fargs)
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_txt})
+                    for im in imgs:
+                        extra_imgs.append({"type": "image_url", "image_url": {"url": f"data:{im['media_type']};base64,{im['data']}"}})
+                if extra_imgs:
+                    messages.append({"role": "user", "content": [{"type": "text", "text": "Imagens retornadas pela ferramenta:"}, *extra_imgs]})
+
+        full_reply = "\n".join(reply_parts)
+        if full_reply:
+            self.history.append({"role": "assistant", "text": full_reply})
+        await self.hub.broadcast_panel({"type": "chat_done", "is_error": False})
+        return {"ok": True, "reply": full_reply, "provider": "openai", "model": model}
+
+    # ── 4. Local Ollama (RTX 3060 — zero credits, native tool calling + WoL) ──
+
+    async def _send_ollama(self, text: str, model: str) -> dict[str, Any]:
+        base = ollama_wol.ollama_url()
+        if not base:
+            raise RuntimeError("Ollama não configurado em ~/.config/claudio/settings.json.")
+        if not ollama_wol.is_alive(timeout=2.0):
+            loop = asyncio.get_running_loop()
+            ok, note = await asyncio.to_thread(
+                ollama_wol.ensure_online,
+                lambda f, ln: asyncio.run_coroutine_threadsafe(self.hub.emit_progress("ollama", f, ln), loop),
+            )
+            await self.hub.emit_progress("ollama", 1.0, note or "pronto", state="done")
+            if not ok:
+                raise RuntimeError(note or "Ollama offline")
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": tools_bridge.system_prompt(self._compact_context())},
+            *[{"role": m["role"], "content": m["text"]} for m in self.history[-12:]],
+        ]
+        tools = tools_bridge.openai_tools()
+        reply_parts: list[str] = []
+
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            for _step in range(8):
+                if self._cancel_event and self._cancel_event.is_set():
+                    break
+                r = await client.post(
+                    f"{base}/api/chat",
+                    json={
+                        "model": model,
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": str(config.env("OLLAMA_KEEP_ALIVE", "2m")),
+                        "options": {"temperature": 0.2, "num_ctx": 8192},
+                        "messages": messages,
+                        "tools": tools,
+                    },
+                )
+                if r.status_code != 200:
+                    raise RuntimeError(f"Ollama HTTP {r.status_code}: {r.text[:300]}")
+                msg = r.json().get("message") or {}
+                messages.append(msg)
+                if msg.get("content"):
+                    reply_parts.append(msg["content"])
+                    await self.hub.broadcast_panel({"type": "chat_assistant", "text": msg["content"]})
+                tcalls = msg.get("tool_calls") or []
+                if not tcalls:
+                    break
+                for tc in tcalls:
+                    fn = tc.get("function") or {}
+                    fargs = fn.get("arguments") or {}
+                    if isinstance(fargs, str):
+                        try:
+                            fargs = json.loads(fargs)
+                        except ValueError:
+                            fargs = {}
+                    out_txt, imgs = await self._run_tool_and_emit(fn.get("name", ""), fargs)
+                    messages.append({"role": "tool", "content": out_txt})
+                    if imgs:
+                        messages.append({
+                            "role": "user",
+                            "content": "Analise estas imagens retornadas pela ferramenta.",
+                            "images": [im["data"] for im in imgs[:2]],
+                        })
+
+        full_reply = "\n".join(reply_parts)
+        if full_reply:
+            self.history.append({"role": "assistant", "text": full_reply})
+        await self.hub.broadcast_panel({"type": "chat_done", "is_error": False})
+        return {"ok": True, "reply": full_reply, "provider": "ollama", "model": model}
+
+    # ── Fallback: direct Anthropic API ──
+
     async def _send_anthropic(self, text: str, model: str) -> dict[str, Any]:
-        """Optional direct Anthropic API backend (requires `claudio[anthropic]` + ANTHROPIC_API_KEY)."""
+        key = get_api_key("anthropic_api_key", "ANTHROPIC_API_KEY")
+        if not key:
+            raise RuntimeError("Claude Code CLI não encontrado e ANTHROPIC_API_KEY ausente.")
         import anthropic  # type: ignore
 
-        client = anthropic.AsyncAnthropic()
+        client = anthropic.AsyncAnthropic(api_key=key)
         mdl_map = {"haiku": "claude-haiku-4-5", "sonnet": "claude-sonnet-4-5", "opus": "claude-opus-4-5"}
         msgs = [{"role": m["role"], "content": m["text"]} for m in self.history[-20:]]
         resp = await client.messages.create(
             model=mdl_map.get(model, model),
             max_tokens=2048,
-            system="Você é o Cláudio v2, assistente de edição no Premiere Pro. Seja direto e objetivo.\n" + self._compact_context(),
+            system=tools_bridge.system_prompt(self._compact_context()),
             messages=msgs,  # type: ignore[arg-type]
         )
         reply = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")

@@ -1,8 +1,7 @@
 /**
- * Cláudio v2 UXP Panel — connects to the local Python daemon (127.0.0.1:7788) over two
- * persistent WebSockets:
- *   - /ws/premiere : answers atomic Premiere UXP RPC commands and pushes live state
- *   - /ws/panel    : receives progress updates, chat stream, and typed Artifact Cards (zero regex!)
+ * Cláudio v2 UXP Panel — Premiere Pro 25.6+ / 2027 native Spectrum Dark panel.
+ * Connects over two persistent WebSockets (/ws/premiere + /ws/panel) to the local daemon (127.0.0.1:7788).
+ * Supports multi-provider AI chat (Claude Code / Gemini CLI / Codex CLI / Ollama RTX 3060) with typed artifacts.
  */
 import { PremiereBridge } from "./premiere/bridge";
 
@@ -12,9 +11,44 @@ const DAEMON_WS = "ws://127.0.0.1:7788";
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 const bridge = new PremiereBridge();
 
+interface ProviderInfo {
+  id: string;
+  label: string;
+  ready: boolean;
+  alive?: boolean;
+  auth?: string;
+  mode: string;
+  install_hint?: string;
+  models: { id: string; label: string }[];
+}
+
+const DEFAULT_MODELS: Record<string, { id: string; label: string }[]> = {
+  claude: [
+    { id: "sonnet", label: "Sonnet (padrão)" },
+    { id: "opus", label: "Opus (máximo)" },
+    { id: "haiku", label: "Haiku (rápido)" },
+  ],
+  gemini: [
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+  ],
+  openai: [
+    { id: "gpt-4.1", label: "GPT-4.1" },
+    { id: "gpt-4o", label: "GPT-4o" },
+    { id: "o4-mini", label: "o4-mini" },
+  ],
+  ollama: [
+    { id: "gemma4:12b", label: "gemma4:12b (3060)" },
+    { id: "qwen3.5:9b", label: "qwen3.5:9b (3060)" },
+    { id: "qwen3-vl:8b-instruct", label: "qwen3-vl:8b (leve)" },
+  ],
+};
+
 let lastStateJson = "";
 let currentProject: string | null = null;
 let currentSequence: string | null = null;
+let currentSearchKind = "all";
+let providersCache: ProviderInfo[] = [];
 let premiereWs: WebSocket | null = null;
 let panelWs: WebSocket | null = null;
 
@@ -35,16 +69,81 @@ function backupXmlPath(proj: string | null, seq: string | null): string | null {
   return `${dir}/claudio_backups/${safe}_${stamp}.xml`;
 }
 
+function formatTimecode(sec: number): string {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = Math.floor(s % 60);
+  const cs = Math.floor((s - Math.floor(s)) * 10);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(h)}:${pad(m)}:${pad(rem)}.${cs}`;
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderSimpleMarkdown(md: string): string {
+  const safe = escapeHtml(md);
+  const lines = safe.split(/\r?\n/);
+  const out: string[] = [];
+  let inList = false;
+  const fmt = (ln: string) =>
+    ln
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (!t) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      continue;
+    }
+    if (/^[-*•]\s+/.test(t)) {
+      if (!inList) { out.push("<ul>"); inList = true; }
+      out.push(`<li>${fmt(t.replace(/^[-*•]\s+/, ""))}</li>`);
+    } else if (/^#{1,3}\s+/.test(t)) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push(`<p><strong>${fmt(t.replace(/^#{1,3}\s+/, ""))}</strong></p>`);
+    } else {
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push(`<p>${fmt(t)}</p>`);
+    }
+  }
+  if (inList) out.push("</ul>");
+  return out.join("") || `<p>${safe}</p>`;
+}
+
+function switchTab(tabId: string) {
+  document.querySelectorAll<HTMLElement>(".tab").forEach((el) => {
+    el.classList.toggle("active", el.dataset.tab === tabId);
+  });
+  document.querySelectorAll<HTMLElement>(".view").forEach((el) => {
+    el.classList.toggle("active", el.id === `view-${tabId}`);
+  });
+  if (tabId === "providers") refreshProviders();
+}
+
+function clearEmptyState() {
+  const em = document.getElementById("chat-empty");
+  if (em) em.style.display = "none";
+}
+
 function appendMessage(role: "user" | "assistant" | "meta" | "tool", text: string) {
+  clearEmptyState();
   const log = $("#chat-log");
   const div = document.createElement("div");
   div.className = `msg ${role}`;
-  div.textContent = text;
+  if (role === "assistant") {
+    div.innerHTML = renderSimpleMarkdown(text);
+  } else {
+    div.textContent = text;
+  }
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
 }
 
 function appendImage(mediaType: string, base64Data: string) {
+  clearEmptyState();
   const log = $("#chat-log");
   const img = document.createElement("img");
   img.className = "chat-img";
@@ -54,19 +153,24 @@ function appendImage(mediaType: string, base64Data: string) {
 }
 
 function appendArtifactCard(artifact: { id?: string; kind: string; label: string; path: string }) {
+  clearEmptyState();
   const log = $("#chat-log");
   const card = document.createElement("div");
   card.className = "artifact-card";
 
   const info = document.createElement("div");
   info.className = "artifact-info";
-  info.innerHTML = `<span class="badge">${artifact.kind}</span> <strong>${artifact.label}</strong><div class="artifact-path">${artifact.path}</div>`;
+  info.innerHTML =
+    `<div class="artifact-top"><span class="artifact-kind">${escapeHtml(artifact.kind)}</span>` +
+    `<span class="artifact-label">${escapeHtml(artifact.label)}</span></div>` +
+    `<div class="artifact-path">${escapeHtml(artifact.path)}</div>`;
 
-  const btn = document.createElement("button");
+  const btn = document.createElement("div");
   btn.className = "btn-apply";
-  btn.textContent = artifact.kind === "sequence_xml" ? "Importar no Premiere" : "Aplicar na timeline";
+  btn.setAttribute("role", "button");
+  btn.textContent = artifact.kind === "sequence_xml" ? "Importar" : "Aplicar";
   btn.onclick = async () => {
-    btn.disabled = true;
+    if (btn.classList.contains("done")) return;
     btn.textContent = "Aplicando…";
     try {
       const r = await fetch(`${DAEMON_HTTP}/api/actions/apply_artifact`, {
@@ -75,11 +179,14 @@ function appendArtifactCard(artifact: { id?: string; kind: string; label: string
         body: JSON.stringify(artifact),
       });
       const data = await r.json();
-      btn.textContent = r.ok ? "Aplicado ✓" : `Erro: ${data.detail || "falhou"}`;
-      if (!r.ok) btn.disabled = false;
+      if (r.ok) {
+        btn.textContent = "Aplicado";
+        btn.classList.add("done");
+      } else {
+        btn.textContent = `Erro: ${data.detail || "falhou"}`;
+      }
     } catch {
-      btn.textContent = "Erro de conexão";
-      btn.disabled = false;
+      btn.textContent = "Sem daemon";
     }
   };
 
@@ -88,11 +195,98 @@ function appendArtifactCard(artifact: { id?: string; kind: string; label: string
   log.scrollTop = log.scrollHeight;
 }
 
+function populateModelsForProvider(provId: string) {
+  const found = providersCache.find((p) => p.id === provId);
+  const models = found?.models || DEFAULT_MODELS[provId] || DEFAULT_MODELS.claude;
+  const sel = $("#model-select") as HTMLSelectElement;
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.label;
+    sel.appendChild(opt);
+  }
+  if (models.some((m) => m.id === prev)) sel.value = prev;
+}
+
+async function refreshProviders() {
+  try {
+    const r = await fetch(`${DAEMON_HTTP}/api/providers`);
+    if (!r.ok) return;
+    const data = await r.json();
+    providersCache = data.providers || [];
+
+    // Update RTX 3060 status tag in header
+    const gDot = $("#gpu-dot");
+    const ol = providersCache.find((p) => p.id === "ollama");
+    if (data.ollama_alive) {
+      gDot.className = "dot on";
+      $("#gpu-label").textContent = "3060 on";
+    } else if (ol?.ready) {
+      gDot.className = "dot idle";
+      $("#gpu-label").textContent = "3060 WoL";
+    } else {
+      gDot.className = "dot off";
+      $("#gpu-label").textContent = "3060 off";
+    }
+
+    const provSel = $("#provider-select") as HTMLSelectElement;
+    populateModelsForProvider(provSel.value);
+
+    // Render Provedores tab
+    const box = $("#provider-list");
+    box.innerHTML = "";
+    for (const p of providersCache) {
+      const card = document.createElement("div");
+      card.className = "prov-card";
+      const dotCls = p.id === "ollama" ? (p.alive ? "on" : p.ready ? "warn" : "off") : (p.ready ? "on" : "off");
+      let html =
+        `<div class="prov-top"><span class="prov-name">${escapeHtml(p.label)}</span>` +
+        `<span style="display:flex;align-items:center;gap:5px"><span class="dot ${dotCls}"></span>` +
+        `<span class="prov-mode">${escapeHtml(p.mode)}</span></span></div>`;
+      if (!p.ready && p.install_hint) {
+        html += `<div class="prov-cmd">${escapeHtml(p.install_hint)}</div>`;
+      }
+      card.innerHTML = html;
+      box.appendChild(card);
+    }
+  } catch { /* daemon starting */ }
+}
+
+async function saveApiKeys() {
+  const body: Record<string, string> = {};
+  const g = ($("#key-gemini") as HTMLInputElement).value.trim();
+  const o = ($("#key-openai") as HTMLInputElement).value.trim();
+  const a = ($("#key-anthropic") as HTMLInputElement).value.trim();
+  if (g) body.gemini_api_key = g;
+  if (o) body.openai_api_key = o;
+  if (a) body.anthropic_api_key = a;
+  const st = $("#keys-status");
+  if (!Object.keys(body).length) {
+    st.textContent = "Preencha ao menos uma chave.";
+    return;
+  }
+  const r = await fetch(`${DAEMON_HTTP}/api/providers/keys`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  st.textContent = r.ok ? "Salvo em ~/.config/claudio/keys.json" : "Erro ao salvar";
+  if (r.ok) {
+    ($("#key-gemini") as HTMLInputElement).value = "";
+    ($("#key-openai") as HTMLInputElement).value = "";
+    ($("#key-anthropic") as HTMLInputElement).value = "";
+    refreshProviders();
+  }
+}
+
 function connectPremiereBridge() {
   premiereWs = new WebSocket(`${DAEMON_WS}/ws/premiere`);
   premiereWs.onopen = async () => {
     $("#conn-dot").className = "dot on";
     await pushState(true);
+    refreshProviders();
   };
   premiereWs.onmessage = async (ev) => {
     let msg: any;
@@ -122,9 +316,10 @@ function connectPanelFeed() {
         const s = msg.state || {};
         currentProject = s.project || null;
         currentSequence = s.sequence || null;
-        $("#slate-proj").textContent = s.project ? s.project.split(/[\\/]/).pop() : "sem projeto";
-        $("#slate-seq").textContent = s.sequence || "—";
-        $("#slate-tc").textContent = `${Number(s.playhead_s || 0).toFixed(1)}s`;
+        $("#slate-proj").textContent = s.project ? s.project.split(/[\\/]/).pop() : "Sem projeto aberto";
+        const sz = s.frame_size ? ` · ${s.frame_size}` : "";
+        $("#slate-seq").textContent = s.sequence ? `${s.sequence}${sz}` : "Nenhuma sequência ativa";
+        $("#slate-tc").textContent = formatTimecode(Number(s.playhead_s || 0));
         break;
       }
       case "progress": {
@@ -135,28 +330,32 @@ function connectPanelFeed() {
         break;
       }
       case "artifact":
+        switchTab("chat");
         appendArtifactCard(msg.artifact);
         break;
       case "chat_user":
+        switchTab("chat");
         appendMessage("user", msg.text);
         break;
       case "chat_assistant":
         appendMessage("assistant", msg.text);
         break;
       case "chat_tool_start":
-        appendMessage("tool", `⚙ ${msg.tool}`);
+        appendMessage("tool", `> ${msg.tool}`);
         break;
       case "chat_image":
         appendImage(msg.media_type, msg.data);
         break;
       case "chat_done": {
         const cost = msg.cost_usd != null ? ` · US$ ${Number(msg.cost_usd).toFixed(2)}` : "";
-        appendMessage("meta", `${msg.is_error ? "erro" : "pronto"}${cost}`);
+        appendMessage("meta", `${msg.is_error ? "erro" : "concluído"}${cost}`);
         break;
       }
-      case "chat_reset":
-        $("#chat-log").innerHTML = "";
+      case "chat_reset": {
+        const log = $("#chat-log");
+        log.innerHTML = "";
         break;
+      }
     }
   };
   panelWs.onclose = () => setTimeout(connectPanelFeed, 2500);
@@ -175,6 +374,7 @@ async function pushState(force = false) {
 }
 
 async function runLocalAction(action: string) {
+  switchTab("chat");
   const root = jobRootFromProject(currentProject);
   if (!root) return appendMessage("meta", "Salve ou abra um projeto no Premiere primeiro.");
 
@@ -190,7 +390,7 @@ async function runLocalAction(action: string) {
     }
   }
 
-  appendMessage("tool", `● ${action} (local, sem IA)…`);
+  appendMessage("tool", `> ${action} (local, sem crédito)…`);
   const r = await fetch(`${DAEMON_HTTP}/api/actions/${action}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -199,11 +399,15 @@ async function runLocalAction(action: string) {
   const data = await r.json();
   if (!r.ok) return appendMessage("meta", `Erro em ${action}: ${data.detail || JSON.stringify(data)}`);
   if (action === "describe") {
-    const warn = data.gpu_warning ? ` · ⚠ ${data.gpu_warning}` : "";
+    const warn = data.gpu_warning ? `\n**Aviso VRAM:** ${data.gpu_warning}` : "";
     const wake = data.wake_note ? ` (${data.wake_note})` : "";
-    return appendMessage("assistant", `Decupagem ${data.engine || "VLM"}${wake}: ${data.clips_curated ?? 0} clipes · ${data.total_heroes ?? 0} hero shots · ${data.total_rejected ?? 0} descartados${warn}`);
+    refreshProviders();
+    return appendMessage(
+      "assistant",
+      `**Decupagem ${data.engine || "VLM"}**${wake}\n- ${data.clips_curated ?? 0} clipes avaliados\n- ${data.total_heroes ?? 0} hero shots (★4–5)\n- ${data.total_rejected ?? 0} trechos descartados${warn}`,
+    );
   }
-  appendMessage("assistant", `${action} concluído: ${JSON.stringify(data.summary || data.sequence || data.indexed || "ok")}`);
+  appendMessage("assistant", `**${action}** concluído: ${JSON.stringify(data.summary || data.sequence || data.indexed || "ok")}`);
 }
 
 const PROMPTS: Record<string, () => string> = {
@@ -216,26 +420,39 @@ const PROMPTS: Record<string, () => string> = {
 async function runSearch() {
   const q = ($("#search-input") as HTMLInputElement).value.trim();
   const root = jobRootFromProject(currentProject);
-  if (!q || !root) return;
+  const box = $("#search-results");
+  if (!root) {
+    box.innerHTML = `<div class="empty-desc">Abra um projeto salvo no Premiere para buscar.</div>`;
+    return;
+  }
+  if (!q) return;
+  box.innerHTML = `<div class="empty-desc">Buscando…</div>`;
   const r = await fetch(`${DAEMON_HTTP}/api/search`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ job_root: root, query: q, limit: 15 }),
+    body: JSON.stringify({ job_root: root, query: q, kind: currentSearchKind, limit: 25 }),
   });
   const data = await r.json();
-  const hits = [...(data.speech || []), ...(data.logs || []), ...(data.visual || [])];
-  const box = $("#search-results");
+  const hits = [
+    ...(data.speech || []).map((h: any) => ({ ...h, _src: "fala" })),
+    ...(data.logs || []).map((h: any) => ({ ...h, _src: "nota" })),
+    ...(data.visual || []).map((h: any) => ({ ...h, s: h.start ?? h.peak, e: h.end ?? (h.peak + 2), text: `CLIP ${h.score}`, _src: "clip" })),
+  ];
   box.innerHTML = "";
   if (!hits.length) {
-    box.textContent = "Nada encontrado.";
+    box.innerHTML = `<div class="empty-desc">Nada encontrado para "${escapeHtml(q)}".</div>`;
     return;
   }
   for (const h of hits) {
-    const item = document.createElement("button");
-    item.className = "hit-row";
-    item.textContent = `${h.clip} (${h.s}s) — ${h.text || h.kind || ""}`;
-    item.onclick = () => bridge.openInSource(h.nle_path || h.path, h.s, h.e);
-    box.appendChild(item);
+    const row = document.createElement("div");
+    row.className = "hit-row";
+    row.setAttribute("role", "button");
+    row.innerHTML =
+      `<div class="hit-top"><span class="hit-clip">${escapeHtml(h.clip || "")}</span>` +
+      `<span class="hit-tc">${formatTimecode(Number(h.s || 0))}</span></div>` +
+      `<div class="hit-text">${escapeHtml(h.text || h._src)}</div>`;
+    row.onclick = () => bridge.openInSource(h.nle_path || h.path, Number(h.s || 0), Number(h.e || (Number(h.s || 0) + 2)));
+    box.appendChild(row);
   }
 }
 
@@ -244,29 +461,65 @@ async function sendChat(overrideText?: string) {
   const text = (overrideText ?? input.value).trim();
   if (!text) return;
   if (!overrideText) input.value = "";
+  switchTab("chat");
+  const provider = ($("#provider-select") as HTMLSelectElement).value;
   const model = ($("#model-select") as HTMLSelectElement).value;
   await fetch(`${DAEMON_HTTP}/api/chat/send`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, model, job_root: jobRootFromProject(currentProject) }),
+    body: JSON.stringify({ text, provider, model, job_root: jobRootFromProject(currentProject) }),
+  });
+}
+
+function onActivate(el: HTMLElement, fn: () => void) {
+  el.onclick = fn;
+  el.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fn();
+    }
   });
 }
 
 function bindUI() {
-  $("#btn-send").onclick = () => sendChat();
-  $("#btn-stop").onclick = () => fetch(`${DAEMON_HTTP}/api/chat/stop`, { method: "POST" });
-  $("#btn-reset").onclick = () => fetch(`${DAEMON_HTTP}/api/chat/reset`, { method: "POST" });
-  $("#btn-search").onclick = runSearch;
-  $("#bin-toggle").onclick = (e) => {
-    if ((e.target as HTMLElement).closest(".bin-controls")) return;
-    $("#action-bin").classList.toggle("shut");
-  };
-  document.querySelectorAll<HTMLButtonElement>("#action-bin button").forEach((b) => {
-    b.onclick = () => {
-      if (b.dataset.local) runLocalAction(b.dataset.local);
-      else if (b.dataset.prompt && PROMPTS[b.dataset.prompt]) sendChat(PROMPTS[b.dataset.prompt]());
-    };
+  populateModelsForProvider(($("#provider-select") as HTMLSelectElement).value);
+
+  document.querySelectorAll<HTMLElement>(".tab").forEach((el) => {
+    onActivate(el, () => switchTab(el.dataset.tab || "chat"));
   });
+
+  document.querySelectorAll<HTMLElement>("#search-kinds .seg").forEach((el) => {
+    onActivate(el, () => {
+      currentSearchKind = el.dataset.kind || "all";
+      document.querySelectorAll<HTMLElement>("#search-kinds .seg").forEach((s) => s.classList.toggle("active", s === el));
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("#view-flow .tile").forEach((el) => {
+    onActivate(el, () => {
+      if (el.dataset.local) runLocalAction(el.dataset.local);
+      else if (el.dataset.prompt && PROMPTS[el.dataset.prompt]) sendChat(PROMPTS[el.dataset.prompt]());
+    });
+  });
+
+  ($("#provider-select") as HTMLSelectElement).onchange = (e) => {
+    populateModelsForProvider((e.target as HTMLSelectElement).value);
+  };
+
+  onActivate($("#btn-send"), () => sendChat());
+  onActivate($("#btn-stop"), () => fetch(`${DAEMON_HTTP}/api/chat/stop`, { method: "POST" }));
+  onActivate($("#btn-reset"), () => fetch(`${DAEMON_HTTP}/api/chat/reset`, { method: "POST" }));
+  onActivate($("#btn-search"), () => runSearch());
+  onActivate($("#btn-refresh-prov"), () => refreshProviders());
+  onActivate($("#btn-save-keys"), () => saveApiKeys());
+
+  $("#search-input").addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runSearch();
+    }
+  });
+
   $("#chat-input").addEventListener("keydown", (e: KeyboardEvent) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -280,4 +533,5 @@ if (typeof document !== "undefined") {
   connectPremiereBridge();
   connectPanelFeed();
   setInterval(() => pushState(false), 2500);
+  setInterval(() => refreshProviders(), 30000);
 }

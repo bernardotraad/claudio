@@ -88,3 +88,24 @@ def test_daemon_websocket_premiere_and_panel_sync(tmp_path: Path):
     r = client.post("/api/search", json={"job_root": str(tmp_path / "job"), "query": "varanda"})
     assert r.status_code == 200
     assert len(r.json()["speech"]) == 1
+
+
+def test_multi_provider_bridge_and_status():
+    from claudio.daemon import tools_bridge
+
+    oai = tools_bridge.openai_tools()
+    gem = tools_bridge.gemini_tools()
+    assert len(oai) == 16
+    assert len(gem[0]["functionDeclarations"]) == 16
+
+    out_txt, arts, imgs = tools_bridge.execute_tool("recipe", {"action": "list"})
+    parsed = json.loads(out_txt)
+    assert len(parsed["receitas"]) >= 10
+    assert arts == [] and imgs == []
+
+    app = create_app()
+    client = TestClient(app)
+    r = client.get("/api/providers")
+    assert r.status_code == 200
+    ids = [p["id"] for p in r.json()["providers"]]
+    assert ids == ["claude", "gemini", "openai", "ollama"]
