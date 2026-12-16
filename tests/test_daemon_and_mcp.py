@@ -109,3 +109,29 @@ def test_multi_provider_bridge_and_status():
     assert r.status_code == 200
     ids = [p["id"] for p in r.json()["providers"]]
     assert ids == ["claude", "gemini", "openai", "ollama"]
+
+
+def test_per_project_chat_history_persists_and_resets(tmp_path: Path):
+    proj = tmp_path / "meu_projeto.prproj"
+    proj.write_bytes(b"")
+
+    app1 = create_app()
+    app1.state.chat.load_for_project(str(proj))
+    app1.state.chat.session_id = "sess-abc-123"
+    app1.state.chat._record_event({"kind": "user", "text": "faz um qc"})
+    app1.state.chat._record_event({"kind": "assistant", "text": "Tudo limpo!"})
+
+    chat_file = proj.with_suffix(".claudio-chat.json")
+    assert chat_file.is_file()
+
+    # Fresh daemon instance reloads exact conversation + Claude session_id
+    app2 = create_app()
+    c2 = TestClient(app2)
+    res = c2.get("/api/chat/history", params={"project": str(proj)}).json()
+    assert res["session_id"] == "sess-abc-123"
+    assert [e["text"] for e in res["events"]] == ["faz um qc", "Tudo limpo!"]
+
+    # Reset clears conversation & session_id
+    c2.post("/api/chat/reset", json={"project": str(proj)})
+    res2 = c2.get("/api/chat/history", params={"project": str(proj)}).json()
+    assert res2["session_id"] is None and res2["events"] == []

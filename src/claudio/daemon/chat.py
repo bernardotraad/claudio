@@ -228,11 +228,78 @@ class ChatSession:
         self._proc: asyncio.subprocess.Process | None = None
         self._cancel_event: asyncio.Event | None = None
         self.history: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.project_path: str | None = None
         self._active_xml: str | None = None
 
-    def reset(self) -> None:
+    @staticmethod
+    def _chat_file(project_path: str | None) -> Path:
+        if project_path:
+            p = Path(config.local_path(project_path))
+            if p.parent.is_dir():
+                return p.with_suffix(".claudio-chat.json")
+        return config.cache_root() / "default-chat.json"
+
+    def _save_state(self) -> None:
+        fp = self._chat_file(self.project_path)
+        payload = {
+            "version": 2,
+            "project": self.project_path,
+            "session_id": self.session_id,
+            "provider": self.provider,
+            "model": self.model,
+            "history": self.history[-60:],
+            "events": self.events[-120:],
+        }
+        try:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = fp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, fp)
+        except OSError:
+            pass
+
+    def _record_event(self, ev: dict[str, Any]) -> None:
+        # Avoid bloating JSON with giant raw base64 images (>450KB)
+        if ev.get("kind") == "image" and len(str(ev.get("data") or "")) > 450_000:
+            return
+        self.events.append(ev)
+        if len(self.events) > 120:
+            self.events = self.events[-120:]
+        self._save_state()
+
+    def load_for_project(self, project_path: str | None) -> dict[str, Any]:
+        """Load persisted chat history + Claude session_id for `project_path`."""
+        norm = config.local_path(project_path) if project_path else None
+        if norm != self.project_path:
+            self.project_path = norm
+            self.session_id = None
+            self.history = []
+            self.events = []
+            fp = self._chat_file(norm)
+            if fp.is_file():
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        self.session_id = data.get("session_id")
+                        self.history = list(data.get("history") or [])
+                        self.events = list(data.get("events") or [])
+                except (OSError, ValueError):
+                    pass
+        return {
+            "project": self.project_path,
+            "session_id": self.session_id,
+            "events": self.events,
+            "chat_file": str(self._chat_file(self.project_path)),
+        }
+
+    def reset(self, project_path: str | None = None) -> None:
+        if project_path is not None:
+            self.project_path = config.local_path(project_path) if project_path else None
         self.session_id = None
         self.history.clear()
+        self.events.clear()
+        self._save_state()
 
     async def stop(self) -> None:
         if self._cancel_event:
@@ -283,11 +350,15 @@ class ChatSession:
         await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": short, "label": lbl})
         await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": lbl})
         out_txt, artifacts, images = await asyncio.to_thread(tools_bridge.execute_tool, short, args)
+        dur_s = round(time.monotonic() - t0, 1)
+        self._record_event({"kind": "tool", "label": lbl, "duration_s": dur_s})
         for art in artifacts:
             await self.hub.emit_artifact(art)
+            self._record_event({"kind": "artifact", "artifact": art})
         for img in images:
             await self.hub.broadcast_panel({"type": "chat_image", "media_type": img["media_type"], "data": img["data"]})
-        await self.hub.broadcast_panel({"type": "chat_tool_done", "duration_s": round(time.monotonic() - t0, 1)})
+            self._record_event({"kind": "image", "media_type": img["media_type"], "data": img["data"]})
+        await self.hub.broadcast_panel({"type": "chat_tool_done", "duration_s": dur_s})
         await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"{self.provider}/{self.model} · analisando resultado…"})
         return out_txt, images
 
@@ -298,9 +369,13 @@ class ChatSession:
         provider: str | None = None,
         model: str | None = None,
         job_root: str | None = None,
+        project_path: str | None = None,
     ) -> dict[str, Any]:
         if self._proc and self._proc.returncode is None:
             return {"ok": False, "error": "Já existe uma resposta em andamento."}
+        proj = project_path or self.hub.state.get("project")
+        if proj:
+            self.load_for_project(str(proj))
         prov = (provider or self.provider or "claude").strip().lower()
         mdl = model or self.model or PROVIDER_MODELS.get(prov, [{"id": "sonnet"}])[0]["id"]
         self.provider, self.model = prov, mdl
@@ -311,6 +386,7 @@ class ChatSession:
             pass
         self._cancel_event = asyncio.Event()
         self.history.append({"role": "user", "text": text})
+        self._record_event({"kind": "user", "text": text})
         await self.hub.broadcast_panel({"type": "chat_user", "text": text})
         self._active_xml = await self._refresh_active_xml()
         await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"{prov}/{mdl} · pensando…"})
@@ -392,10 +468,12 @@ class ChatSession:
                 for b in (ev.get("message") or {}).get("content") or []:
                     if b.get("type") == "text" and b.get("text"):
                         reply_chunks.append(b["text"])
+                        self._record_event({"kind": "assistant", "text": b["text"]})
                         await self.hub.broadcast_panel({"type": "chat_assistant", "text": b["text"]})
                     elif b.get("type") == "tool_use":
                         name = str(b.get("name", "")).replace("mcp__claudio__", "")
                         lbl = _tool_label(name, b.get("input") if isinstance(b.get("input"), dict) else None)
+                        self._record_event({"kind": "tool", "label": lbl})
                         await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": name, "label": lbl})
                         await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": lbl})
             elif etype == "user":
@@ -404,17 +482,18 @@ class ChatSession:
                         continue
                     for art in _extract_typed_artifacts(r.get("content")):
                         await self.hub.emit_artifact(art)
+                        self._record_event({"kind": "artifact", "artifact": art})
                     for c in (r.get("content") if isinstance(r.get("content"), list) else []):
                         if isinstance(c, dict) and c.get("type") == "image" and (c.get("source") or {}).get("data"):
-                            await self.hub.broadcast_panel({
-                                "type": "chat_image",
-                                "media_type": c["source"].get("media_type", "image/jpeg"),
-                                "data": c["source"]["data"],
-                            })
+                            mt = c["source"].get("media_type", "image/jpeg")
+                            dt = c["source"]["data"]
+                            self._record_event({"kind": "image", "media_type": mt, "data": dt})
+                            await self.hub.broadcast_panel({"type": "chat_image", "media_type": mt, "data": dt})
                 await self.hub.broadcast_panel({"type": "chat_tool_done"})
                 await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"claude/{model} · analisando resultado…"})
             elif etype == "result":
                 cost_usd = ev.get("total_cost_usd")
+                self._save_state()
                 await self.hub.broadcast_panel({
                     "type": "chat_done",
                     "duration_ms": ev.get("duration_ms"),
@@ -427,6 +506,7 @@ class ChatSession:
         full_reply = "\n".join(reply_chunks)
         if full_reply:
             self.history.append({"role": "assistant", "text": full_reply})
+            self._save_state()
         return {"ok": rc == 0, "reply": full_reply, "session_id": self.session_id, "cost_usd": cost_usd}
 
     # ── 2a. Google Gemini CLI (conta Google / OAuth — sem API key!) ──
@@ -548,6 +628,7 @@ class ChatSession:
         full_reply = "\n".join(reply_parts)
         if full_reply:
             self.history.append({"role": "assistant", "text": full_reply})
+            self._record_event({"kind": "assistant", "text": full_reply})
         await self.hub.broadcast_panel({"type": "chat_done", "is_error": False})
         return {"ok": True, "reply": full_reply, "provider": "gemini", "model": model}
 
@@ -660,6 +741,7 @@ class ChatSession:
         full_reply = "\n".join(reply_parts)
         if full_reply:
             self.history.append({"role": "assistant", "text": full_reply})
+            self._record_event({"kind": "assistant", "text": full_reply})
         await self.hub.broadcast_panel({"type": "chat_done", "is_error": False})
         return {"ok": True, "reply": full_reply, "provider": "openai", "model": model}
 
@@ -732,6 +814,7 @@ class ChatSession:
         full_reply = "\n".join(reply_parts)
         if full_reply:
             self.history.append({"role": "assistant", "text": full_reply})
+            self._record_event({"kind": "assistant", "text": full_reply})
         await self.hub.broadcast_panel({"type": "chat_done", "is_error": False})
         return {"ok": True, "reply": full_reply, "provider": "ollama", "model": model}
 

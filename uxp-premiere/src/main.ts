@@ -52,6 +52,7 @@ let providersCache: ProviderInfo[] = [];
 let selectedProvider = "claude";
 let selectedModel = "sonnet";
 let syncedSavedProvider = false;
+let loadedChatProject: string | null = "__unloaded__";
 let premiereWs: WebSocket | null = null;
 let panelWs: WebSocket | null = null;
 let activityStartMs: number | null = null;
@@ -444,20 +445,66 @@ function connectPremiereBridge() {
   };
 }
 
+async function loadChatHistory(project: string | null) {
+  const key = project || "";
+  if (loadedChatProject === key) return;
+  loadedChatProject = key;
+  try {
+    const qs = project ? `?project=${encodeURIComponent(project)}` : "";
+    const r = await fetch(`${DAEMON_HTTP}/api/chat/history${qs}`);
+    if (!r.ok) return;
+    const data = await r.json();
+    const events: any[] = data.events || [];
+    const log = $("#chat-log");
+    log.innerHTML = "";
+    activeToolRow = null;
+    if (!events.length) {
+      log.innerHTML =
+        `<div class="empty-state" id="chat-empty"><div class="empty-title">Cláudio v2 pronto</div>` +
+        `<div class="empty-desc">Use a aba <strong>Fluxo</strong> para preparar/decupar sem crédito de IA ou peça uma escaleta, corte, legenda ou QC abaixo.</div></div>`;
+      return;
+    }
+    for (const ev of events) {
+      if (ev.kind === "user" && ev.text) {
+        appendMessage("user", ev.text);
+      } else if (ev.kind === "assistant" && ev.text) {
+        appendMessage("assistant", ev.text);
+      } else if (ev.kind === "tool" && ev.label) {
+        appendToolRow(ev.label);
+        finishActiveToolRow(ev.duration_s);
+      } else if (ev.kind === "image" && ev.data) {
+        appendImage(ev.media_type || "image/jpeg", ev.data);
+      } else if (ev.kind === "artifact" && ev.artifact) {
+        appendArtifactCard(ev.artifact);
+      }
+    }
+    appendMessage("meta", "conversa anterior restaurada");
+  } catch { /* daemon not ready yet */ }
+}
+
 function connectPanelFeed() {
   panelWs = new WebSocket(`${DAEMON_WS}/ws/panel`);
+  panelWs.onopen = () => {
+    if (currentProject !== null || loadedChatProject === "__unloaded__") {
+      loadChatHistory(currentProject);
+    }
+  };
   panelWs.onmessage = (ev) => {
     let msg: any;
     try { msg = JSON.parse(String(ev.data)); } catch { return; }
     switch (msg.type) {
       case "premiere_state": {
         const s = msg.state || {};
+        const prevProj = currentProject;
         currentProject = s.project || null;
         currentSequence = s.sequence || null;
         $("#slate-proj").textContent = s.project ? s.project.split(/[\\/]/).pop() : "Sem projeto aberto";
         const sz = s.frame_size ? ` · ${s.frame_size}` : "";
         $("#slate-seq").textContent = s.sequence ? `${s.sequence}${sz}` : "Nenhuma sequência ativa";
         $("#slate-tc").textContent = formatTimecode(Number(s.playhead_s || 0));
+        if (currentProject !== prevProj || loadedChatProject === "__unloaded__") {
+          loadChatHistory(currentProject);
+        }
         break;
       }
       case "progress": {
@@ -633,7 +680,13 @@ async function sendChat(overrideText?: string) {
     await fetch(`${DAEMON_HTTP}/api/chat/send`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, provider, model, job_root: jobRootFromProject(currentProject) }),
+      body: JSON.stringify({
+        text,
+        provider,
+        model,
+        job_root: jobRootFromProject(currentProject),
+        project: currentProject,
+      }),
     });
   } catch (err: any) {
     setActivity(false);
@@ -690,7 +743,13 @@ function bindUI() {
 
   onActivate($("#btn-send"), () => sendChat());
   onActivate($("#btn-stop"), () => fetch(`${DAEMON_HTTP}/api/chat/stop`, { method: "POST" }));
-  onActivate($("#btn-reset"), () => fetch(`${DAEMON_HTTP}/api/chat/reset`, { method: "POST" }));
+  onActivate($("#btn-reset"), () =>
+    fetch(`${DAEMON_HTTP}/api/chat/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: currentProject }),
+    })
+  );
   onActivate($("#btn-search"), () => runSearch());
   onActivate($("#btn-refresh-prov"), () => refreshProviders());
   onActivate($("#btn-save-keys"), () => saveApiKeys());

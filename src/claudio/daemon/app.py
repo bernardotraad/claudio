@@ -48,6 +48,7 @@ class ChatSendBody(BaseModel):
     provider: str | None = None
     model: str | None = None
     job_root: str | None = None
+    project: str | None = None
 
 
 class KeysBody(BaseModel):
@@ -226,7 +227,11 @@ def create_app() -> FastAPI:
                 lines.append(f"- `{it.get('tc', '')}` **{tag}** — {it.get('issue')}: {it.get('detail')}")
             for w in ew:
                 lines.append(f"- `{w.get('track', 'V1')}` *edição* — {w.get('message')}")
-            await hub.broadcast_panel({"type": "chat_assistant", "text": "\n".join(lines)})
+            report_txt = "\n".join(lines)
+            if hub.state.get("project"):
+                chat.load_for_project(str(hub.state["project"]))
+            chat._record_event({"kind": "assistant", "text": report_txt})
+            await hub.broadcast_panel({"type": "chat_assistant", "text": report_txt})
             return {"ok": True, **rep}
 
         if action == "stereo":
@@ -347,13 +352,25 @@ def create_app() -> FastAPI:
 
         raise HTTPException(404, f"Ação desconhecida: {action}")
 
+    @app.get("/api/chat/history")
+    async def chat_history(project: str | None = None) -> dict[str, Any]:
+        proj = project or hub.state.get("project")
+        return chat.load_for_project(str(proj) if proj else None)
+
     @app.post("/api/chat/send")
     async def chat_send(body: ChatSendBody) -> dict[str, Any]:
-        return await chat.send(body.text, provider=body.provider, model=body.model, job_root=body.job_root)
+        return await chat.send(
+            body.text,
+            provider=body.provider,
+            model=body.model,
+            job_root=body.job_root,
+            project_path=body.project,
+        )
 
     @app.post("/api/chat/reset")
-    async def chat_reset() -> dict[str, Any]:
-        chat.reset()
+    async def chat_reset(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        proj = (payload or {}).get("project") or hub.state.get("project")
+        chat.reset(str(proj) if proj else None)
         await hub.broadcast_panel({"type": "chat_reset"})
         return {"ok": True}
 
