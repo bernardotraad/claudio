@@ -27,6 +27,7 @@ from claudio.media import clip_search, describe, indexer
 from claudio.media.store import JobStore
 from claudio.motion import captions_render
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
+from claudio.timeline.validate import editorial_warnings
 
 
 class RpcBody(BaseModel):
@@ -134,6 +135,22 @@ def create_app() -> FastAPI:
             out["logs"] = store.search_logs(body.query, limit=body.limit)
         return out
 
+    async def _ensure_xml(xml_path: str | None) -> str:
+        if not xml_path:
+            raise HTTPException(400, "xml_path obrigatório")
+        lp = Path(config.local_path(xml_path))
+        if not lp.is_file():
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            if hub.is_premiere_connected:
+                await hub.call_premiere("exportXml", {"path": str(lp)}, timeout=30.0)
+                for _ in range(10):
+                    if lp.is_file() and lp.stat().st_size > 0:
+                        break
+                    await asyncio.sleep(0.15)
+        if not lp.is_file():
+            raise HTTPException(400, f"XML não encontrado após exportação: {lp}")
+        return str(lp)
+
     @app.post("/api/actions/{action}")
     async def api_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         job_root = payload.get("job_root") or (
@@ -182,16 +199,25 @@ def create_app() -> FastAPI:
             return res
 
         if action == "qc":
-            xml = payload.get("xml_path")
-            if not xml:
-                raise HTTPException(400, "xml_path obrigatório")
+            xml = await _ensure_xml(payload.get("xml_path"))
             ir = read_fcp7(xml)
-            return {"ok": True, **qc.qc_timeline(ir, platform=payload.get("platform"))}
+            rep = qc.qc_timeline(ir, platform=payload.get("platform"))
+            ew = [w.model_dump() for w in editorial_warnings(ir)]
+            rep["editorial_warnings"] = ew
+            lines = [
+                f"**QC — {rep['timeline']}** (`{rep['size']}` · `{rep['fps']}` · {rep['duration_s']}s)",
+                f"- **{rep['summary']['erros']} erro(s)** · **{rep['summary']['avisos']} aviso(s)** · **{len(ew)} dica(s) de edição**",
+            ]
+            for it in rep.get("issues", []):
+                tag = "ERRO" if it.get("severity") == "erro" else "aviso"
+                lines.append(f"- `{it.get('tc', '')}` **{tag}** — {it.get('issue')}: {it.get('detail')}")
+            for w in ew:
+                lines.append(f"- `{w.get('track', 'V1')}` *edição* — {w.get('message')}")
+            await hub.broadcast_panel({"type": "chat_assistant", "text": "\n".join(lines)})
+            return {"ok": True, **rep}
 
         if action == "stereo":
-            xml = payload.get("xml_path")
-            if not xml:
-                raise HTTPException(400, "xml_path obrigatório")
+            xml = await _ensure_xml(payload.get("xml_path"))
             ir = read_fcp7(xml)
             new_ir, rep = stereo.apply_stereo_fix(ir, normalize=bool(payload.get("normalize", False)))
             out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (estéreo)")
@@ -200,9 +226,7 @@ def create_app() -> FastAPI:
             return {"ok": True, **rep, "xml": exp, "artifact": art}
 
         if action == "sfx":
-            xml = payload.get("xml_path")
-            if not xml:
-                raise HTTPException(400, "xml_path obrigatório")
+            xml = await _ensure_xml(payload.get("xml_path"))
             ir = read_fcp7(xml)
             out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (com SFX)")
             words = captions_render.timeline_words(ir, JobStore(job_root)) if job_root else None
@@ -212,18 +236,16 @@ def create_app() -> FastAPI:
             return {"ok": True, **rep, "xml": exp, "artifact": art}
 
         if action == "flatten":
-            xml = payload.get("xml_path")
-            if not xml:
-                raise HTTPException(400, "xml_path obrigatório")
+            xml = await _ensure_xml(payload.get("xml_path"))
             out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (sem aninhadas)")
             res = flatten_fcp7(xml, out)
             art = await hub.emit_artifact({"kind": "sequence_xml", "label": res["sequence"], "path": res["nle_path"]})
             return {"ok": True, **res, "artifact": art}
 
         if action == "clean_speech":
-            xml = payload.get("xml_path")
-            if not xml or not job_root:
-                raise HTTPException(400, "xml_path e job_root obrigatórios")
+            xml = await _ensure_xml(payload.get("xml_path"))
+            if not job_root:
+                raise HTTPException(400, "job_root obrigatório")
             ir = read_fcp7(xml)
             store = JobStore(job_root)
             F = ir.fps_float
@@ -246,9 +268,9 @@ def create_app() -> FastAPI:
             return {"ok": True, **rep, "xml": exp, "artifact": art}
 
         if action == "captions_srt":
-            xml = payload.get("xml_path")
-            if not xml or not job_root:
-                raise HTTPException(400, "xml_path e job_root obrigatórios")
+            xml = await _ensure_xml(payload.get("xml_path"))
+            if not job_root:
+                raise HTTPException(400, "job_root obrigatório")
             ir = read_fcp7(xml)
             store = JobStore(job_root)
             out_srt = config.profile_folder("legendas", job_root) / f"{ir.name}.srt"
