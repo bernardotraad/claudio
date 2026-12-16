@@ -51,6 +51,91 @@ let currentSearchKind = "all";
 let providersCache: ProviderInfo[] = [];
 let premiereWs: WebSocket | null = null;
 let panelWs: WebSocket | null = null;
+let activityStartMs: number | null = null;
+let activityTimer: any = null;
+let activeToolRow: HTMLElement | null = null;
+let activeToolStartMs = 0;
+
+function formatElapsed(ms: number): string {
+  const tot = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(tot / 60);
+  const s = tot % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function setActivity(active: boolean, label = "", fraction: number | null = null) {
+  const bar = $("#progress-wrap");
+  const fill = $("#progress-fill");
+  const sendBtn = $("#btn-send");
+  const stopBtn = $("#btn-stop");
+
+  if (!active) {
+    bar.style.display = "none";
+    bar.classList.remove("indeterminate");
+    fill.style.width = "0%";
+    activityStartMs = null;
+    if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
+    sendBtn.classList.remove("disabled");
+    sendBtn.textContent = "Enviar";
+    stopBtn.classList.remove("danger");
+    return;
+  }
+
+  bar.style.display = "block";
+  if (label) $("#progress-text").textContent = label;
+  if (fraction != null && fraction >= 0) {
+    bar.classList.remove("indeterminate");
+    fill.style.width = `${Math.max(4, Math.min(100, Math.round(fraction * 100)))}%`;
+  } else {
+    bar.classList.add("indeterminate");
+    const step = ((Date.now() / 40) % 70) + 15;
+    fill.style.width = `${Math.round(step)}%`;
+  }
+  sendBtn.classList.add("disabled");
+  sendBtn.textContent = "Rodando…";
+  stopBtn.classList.add("danger");
+
+  if (activityStartMs === null) {
+    activityStartMs = Date.now();
+    $("#progress-elapsed").textContent = "0:00";
+    if (activityTimer) clearInterval(activityTimer);
+    activityTimer = setInterval(() => {
+      if (activityStartMs !== null) {
+        $("#progress-elapsed").textContent = formatElapsed(Date.now() - activityStartMs);
+        if (bar.classList.contains("indeterminate")) {
+          const pct = 18 + Math.round(((Date.now() - activityStartMs) / 220) % 68);
+          fill.style.width = `${pct}%`;
+        }
+      }
+    }, 500);
+  }
+}
+
+function appendToolRow(label: string) {
+  clearEmptyState();
+  finishActiveToolRow();
+  const log = $("#chat-log");
+  const div = document.createElement("div");
+  div.className = "msg tool";
+  div.innerHTML = `<span class="tool-lbl">• ${escapeHtml(label)}…</span><span class="msg-tool-t"></span>`;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+  activeToolRow = div;
+  activeToolStartMs = Date.now();
+}
+
+function finishActiveToolRow(durationS?: number) {
+  if (!activeToolRow) return;
+  const elapsed = durationS != null ? durationS : Math.round((Date.now() - activeToolStartMs) / 100) / 10;
+  activeToolRow.classList.add("done");
+  const lbl = activeToolRow.querySelector(".tool-lbl");
+  if (lbl && lbl.textContent) {
+    lbl.textContent = lbl.textContent.replace(/^•\s*/, "✓ ").replace(/…$/, "");
+  }
+  const tm = activeToolRow.querySelector(".msg-tool-t");
+  if (tm) tm.textContent = `${elapsed.toFixed(1)}s`;
+  activeToolRow = null;
+}
 
 function jobRootFromProject(proj: string | null): string | null {
   if (!proj) return null;
@@ -323,10 +408,17 @@ function connectPanelFeed() {
         break;
       }
       case "progress": {
-        const bar = $("#progress-wrap");
-        bar.style.display = msg.state === "done" ? "none" : "block";
-        $("#progress-fill").style.width = `${Math.round((msg.fraction || 0) * 100)}%`;
-        $("#progress-text").textContent = `${msg.kind}: ${msg.label || ""}`;
+        if (msg.state === "done") {
+          setActivity(false);
+        } else {
+          const pct = Math.round((msg.fraction || 0) * 100);
+          setActivity(true, `${msg.kind} (${pct}%): ${msg.label || ""}`, Number(msg.fraction || 0));
+        }
+        break;
+      }
+      case "activity": {
+        if (msg.state === "done") setActivity(false);
+        else setActivity(true, msg.label || "Processando…", null);
         break;
       }
       case "artifact":
@@ -338,17 +430,24 @@ function connectPanelFeed() {
         appendMessage("user", msg.text);
         break;
       case "chat_assistant":
+        finishActiveToolRow();
         appendMessage("assistant", msg.text);
         break;
       case "chat_tool_start":
-        appendMessage("tool", `> ${msg.tool}`);
+        appendToolRow(msg.label || msg.tool);
+        break;
+      case "chat_tool_done":
+        finishActiveToolRow(msg.duration_s);
         break;
       case "chat_image":
         appendImage(msg.media_type, msg.data);
         break;
       case "chat_done": {
+        finishActiveToolRow();
+        const elapsed = activityStartMs !== null ? ` em ${formatElapsed(Date.now() - activityStartMs)}` : "";
+        setActivity(false);
         const cost = msg.cost_usd != null ? ` · US$ ${Number(msg.cost_usd).toFixed(2)}` : "";
-        appendMessage("meta", `${msg.is_error ? "erro" : "concluído"}${cost}`);
+        appendMessage("meta", `${msg.is_error ? "erro" : "concluído"}${elapsed}${cost}`);
         break;
       }
       case "chat_reset": {
@@ -390,24 +489,35 @@ async function runLocalAction(action: string) {
     }
   }
 
-  appendMessage("tool", `> ${action} (local, sem crédito)…`);
-  const r = await fetch(`${DAEMON_HTTP}/api/actions/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ job_root: root, xml_path }),
-  });
-  const data = await r.json();
-  if (!r.ok) return appendMessage("meta", `Erro em ${action}: ${data.detail || JSON.stringify(data)}`);
-  if (action === "describe") {
-    const warn = data.gpu_warning ? `\n**Aviso VRAM:** ${data.gpu_warning}` : "";
-    const wake = data.wake_note ? ` (${data.wake_note})` : "";
-    refreshProviders();
-    return appendMessage(
-      "assistant",
-      `**Decupagem ${data.engine || "VLM"}**${wake}\n- ${data.clips_curated ?? 0} clipes avaliados\n- ${data.total_heroes ?? 0} hero shots (★4–5)\n- ${data.total_rejected ?? 0} trechos descartados${warn}`,
-    );
+  setActivity(true, `Rodando ${action} (local)…`, null);
+  appendToolRow(`${action} (local, sem crédito)`);
+  try {
+    const r = await fetch(`${DAEMON_HTTP}/api/actions/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_root: root, xml_path }),
+    });
+    const data = await r.json();
+    finishActiveToolRow();
+    setActivity(false);
+    if (!r.ok) return appendMessage("meta", `Erro em ${action}: ${data.detail || JSON.stringify(data)}`);
+    if (action === "describe") {
+      const warn = data.gpu_warning ? `\n**Aviso VRAM:** ${data.gpu_warning}` : "";
+      const wake = data.wake_note ? ` (${data.wake_note})` : "";
+      refreshProviders();
+      return appendMessage(
+        "assistant",
+        `**Decupagem ${data.engine || "VLM"}**${wake}\n- ${data.clips_curated ?? 0} clipes avaliados\n- ${data.total_heroes ?? 0} hero shots (★4–5)\n- ${data.total_rejected ?? 0} trechos descartados${warn}`,
+      );
+    }
+    if (action !== "qc") {
+      appendMessage("assistant", `**${action}** concluído: ${JSON.stringify(data.summary || data.sequence || data.indexed || "ok")}`);
+    }
+  } catch (err: any) {
+    finishActiveToolRow();
+    setActivity(false);
+    appendMessage("meta", `Erro de conexão em ${action}: ${err?.message || err}`);
   }
-  appendMessage("assistant", `**${action}** concluído: ${JSON.stringify(data.summary || data.sequence || data.indexed || "ok")}`);
 }
 
 const PROMPTS: Record<string, () => string> = {
@@ -464,11 +574,17 @@ async function sendChat(overrideText?: string) {
   switchTab("chat");
   const provider = ($("#provider-select") as HTMLSelectElement).value;
   const model = ($("#model-select") as HTMLSelectElement).value;
-  await fetch(`${DAEMON_HTTP}/api/chat/send`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, provider, model, job_root: jobRootFromProject(currentProject) }),
-  });
+  setActivity(true, `${provider}/${model} · iniciando…`, null);
+  try {
+    await fetch(`${DAEMON_HTTP}/api/chat/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, provider, model, job_root: jobRootFromProject(currentProject) }),
+    });
+  } catch (err: any) {
+    setActivity(false);
+    appendMessage("meta", `Erro ao enviar: ${err?.message || err}`);
+  }
 }
 
 function onActivate(el: HTMLElement, fn: () => void) {

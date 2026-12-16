@@ -71,6 +71,7 @@ html, body {
 .dot.warn { background: var(--warn); }
 .dot.off { background: var(--err); }
 .dot.idle { background: #585858; }
+.dot.busy { background: var(--accent); }
 
 .proj {
   font-weight: 600;
@@ -141,32 +142,55 @@ html, body {
   margin-left: auto;
 }
 
-/* ── Progress strip ── */
+/* ── Live Activity & Progress strip ── */
 .progress {
   flex: none;
   position: relative;
-  height: 20px;
-  background: var(--input);
-  border-bottom: 1px solid var(--border);
+  height: 24px;
+  background: #17202b;
+  border-bottom: 1px solid #284b6e;
+  overflow: hidden;
 }
 .progress-fill {
   height: 100%;
   width: 0%;
-  background: rgba(45, 140, 235, 0.35);
+  background: rgba(45, 140, 235, 0.34);
   border-right: 2px solid var(--accent);
-  transition: width 0.2s ease-out;
+  transition: width 0.25s ease-out;
 }
-.progress-text {
+.progress.indeterminate .progress-fill {
+  width: 38%;
+  border-right: none;
+  background: rgba(45, 140, 235, 0.28);
+}
+.progress-content {
   position: absolute;
   inset: 0;
   display: flex;
   align-items: center;
+  gap: 7px;
   padding: 0 10px;
+}
+.progress-text {
+  flex: 1;
   font-size: 11px;
+  font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.progress-elapsed {
+  flex: none;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: #9ec8f5;
+}
+.btn.danger {
+  background: #442222;
+  border-color: var(--err);
+  color: #f4b6b4;
 }
 
 /* ── Views ── */
@@ -303,14 +327,30 @@ html, body {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 11px;
   color: var(--muted);
-  padding: 2px 4px;
+  padding: 3px 6px;
+  background: #1f1f1f;
+  border-left: 2px solid var(--accent);
+  border-radius: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.msg.tool.done {
+  border-left-color: var(--ok);
+  color: #7c8a80;
+}
+.msg.tool-time {
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: #6d6d6d;
 }
 .msg.meta {
   font-size: 10px;
   color: var(--muted);
   text-align: right;
   font-variant-numeric: tabular-nums;
-  padding: 0 2px;
+  padding: 0 12px 2px 2px;
 }
 .chat-img {
   max-width: 100%;

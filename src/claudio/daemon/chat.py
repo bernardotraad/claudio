@@ -14,8 +14,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +191,32 @@ def _extract_typed_artifacts(tool_result_content: Any) -> list[dict[str, Any]]:
     return found
 
 
+def _tool_label(name: str, args: dict[str, Any] | None = None) -> str:
+    short = str(name or "").replace("mcp__claudio__", "")
+    a = args or {}
+    act = a.get("action") or a.get("view") or a.get("kind") or ""
+    labels = {
+        "premiere_state": "Lendo estado do Premiere",
+        "premiere_ops": "Aplicando edição no Premiere",
+        "premiere_build_sequence": "Montando sequência",
+        "premiere_sync_multicam": "Sincronizando multicam",
+        "premiere_qc": "Rodando QC da sequência",
+        "media_index": "Indexando/decupando mídia",
+        "media_search": "Buscando no projeto",
+        "media_inspect": "Inspecionando imagem",
+        "analyze_takes": "Analisando takes de fala",
+        "analyze_broll": "Selecionando b-roll limpo",
+        "analyze_music": "Analisando trilha/batida",
+        "captions": "Processando legendas",
+        "overlays": "Renderizando overlay",
+        "audio_tools": "Processando áudio",
+        "recipe": "Carregando receita",
+        "client_profile": "Lendo perfil do cliente",
+    }
+    base = labels.get(short, short)
+    return f"{base} ({act})" if act else base
+
+
 class ChatSession:
     def __init__(self, hub: PremiereHub) -> None:
         self.hub = hub
@@ -198,6 +226,7 @@ class ChatSession:
         self._proc: asyncio.subprocess.Process | None = None
         self._cancel_event: asyncio.Event | None = None
         self.history: list[dict[str, Any]] = []
+        self._active_xml: str | None = None
 
     def reset(self) -> None:
         self.session_id = None
@@ -209,6 +238,28 @@ class ChatSession:
         if self._proc and self._proc.returncode is None:
             self._proc.terminate()
             await self.hub.broadcast_panel({"type": "chat_meta", "text": "parado pelo editor"})
+            await self.hub.broadcast_panel({"type": "chat_done", "is_error": True})
+
+    async def _refresh_active_xml(self) -> str | None:
+        """Export a fresh XML snapshot of the active Premiere sequence so the model never wastes turns grepping."""
+        st = self.hub.state
+        proj, seq = st.get("project"), st.get("sequence")
+        if not (self.hub.is_premiere_connected and proj and seq):
+            return None
+        proj_dir = Path(config.local_path(str(proj))).parent
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", str(seq))[:60]
+        out_xml = proj_dir / "claudio_backups" / f"{safe}_live.xml"
+        out_xml.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": "Exportando sequência ativa do Premiere…"})
+            await self.hub.call_premiere("exportXml", {"path": str(out_xml)}, timeout=20.0)
+            for _ in range(8):
+                if out_xml.is_file() and out_xml.stat().st_size > 0:
+                    return str(out_xml)
+                await asyncio.sleep(0.1)
+        except Exception:
+            pass
+        return str(out_xml) if out_xml.is_file() else None
 
     def _compact_context(self) -> str:
         st = self.hub.state
@@ -217,17 +268,25 @@ class ChatSession:
         sz = st.get("frame_size") or "-"
         ph = f"{float(st.get('playhead_s') or 0):.2f}s"
         sel = len(st.get("selection") or [])
-        return f"[Premiere ao vivo] projeto={proj} | seq={seq} ({sz}) | playhead={ph} | sel={sel}\n"
+        xml_bit = f" | active_xml={self._active_xml}" if self._active_xml else ""
+        return (
+            f"[Premiere ao vivo] projeto={proj} | seq={seq} ({sz}) | playhead={ph} | sel={sel}{xml_bit}\n"
+            f"(Use as tools mcp__claudio__* diretamente; o active_xml já é a exportação atual da sequência ativa.)\n"
+        )
 
     async def _run_tool_and_emit(self, name: str, args: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
         short = name.replace("mcp__claudio__", "")
-        await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": short})
+        lbl = _tool_label(short, args)
+        t0 = time.monotonic()
+        await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": short, "label": lbl})
+        await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": lbl})
         out_txt, artifacts, images = await asyncio.to_thread(tools_bridge.execute_tool, short, args)
         for art in artifacts:
             await self.hub.emit_artifact(art)
         for img in images:
             await self.hub.broadcast_panel({"type": "chat_image", "media_type": img["media_type"], "data": img["data"]})
-        await self.hub.broadcast_panel({"type": "chat_tool_done"})
+        await self.hub.broadcast_panel({"type": "chat_tool_done", "duration_s": round(time.monotonic() - t0, 1)})
+        await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"{self.provider}/{self.model} · analisando resultado…"})
         return out_txt, images
 
     async def send(
@@ -246,6 +305,8 @@ class ChatSession:
         self._cancel_event = asyncio.Event()
         self.history.append({"role": "user", "text": text})
         await self.hub.broadcast_panel({"type": "chat_user", "text": text})
+        self._active_xml = await self._refresh_active_xml()
+        await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"{prov}/{mdl} · pensando…"})
 
         try:
             if prov == "gemini":
@@ -270,6 +331,7 @@ class ChatSession:
             return {"ok": False, "error": err}
         finally:
             self._cancel_event = None
+            await self.hub.broadcast_panel({"type": "activity", "state": "done", "label": ""})
 
     # ── 1. Claude Code CLI (/login) ──
 
@@ -326,7 +388,9 @@ class ChatSession:
                         await self.hub.broadcast_panel({"type": "chat_assistant", "text": b["text"]})
                     elif b.get("type") == "tool_use":
                         name = str(b.get("name", "")).replace("mcp__claudio__", "")
-                        await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": name})
+                        lbl = _tool_label(name, b.get("input") if isinstance(b.get("input"), dict) else None)
+                        await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": name, "label": lbl})
+                        await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": lbl})
             elif etype == "user":
                 for r in (ev.get("message") or {}).get("content") or []:
                     if r.get("type") != "tool_result":
@@ -341,6 +405,7 @@ class ChatSession:
                                 "data": c["source"]["data"],
                             })
                 await self.hub.broadcast_panel({"type": "chat_tool_done"})
+                await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"claude/{model} · analisando resultado…"})
             elif etype == "result":
                 cost_usd = ev.get("total_cost_usd")
                 await self.hub.broadcast_panel({
