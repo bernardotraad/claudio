@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Cláudio v2</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="stripe"></div>
+  <header class="slate">
+    <span id="conn-dot" class="dot off" title="Status do daemon"></span>
+    <span id="slate-proj" class="proj">sem projeto</span>
+    <span id="slate-seq" class="seq">—</span>
+    <span id="slate-tc" class="tc">0.0s</span>
+  </header>
+
+  <section class="bin-header" id="bin-toggle">
+    <span>AÇÕES RÁPIDAS (● sem IA)</span>
+    <div class="bin-controls">
+      <select id="model-select" class="select">
+        <option value="haiku">Haiku</option>
+        <option value="sonnet" selected>Sonnet</option>
+        <option value="opus">Opus</option>
+      </select>
+      <button id="btn-reset" class="chip" title="Nova conversa">＋</button>
+    </div>
+  </section>
+
+  <section id="action-bin" class="action-bin">
+    <div class="group">
+      <span class="glabel g-prep">PREPARAR</span>
+      <button class="chip green" data-local="index">01 Analisar ●</button>
+      <button class="chip green" data-local="stereo">02 Estéreo ●</button>
+      <button class="chip" data-prompt="multicam">03 Multicam</button>
+    </div>
+    <div class="group">
+      <span class="glabel g-edit">MONTAR</span>
+      <button class="chip" data-prompt="recipe">04 Receita</button>
+      <button class="chip green" data-local="clean_speech">05 Limpar falas ●</button>
+      <button class="chip green" data-local="sfx">06 SFX ●</button>
+      <button class="chip green" data-local="flatten">07 Desaninhar ●</button>
+      <button class="chip" data-prompt="trilha">08 Trilha</button>
+    </div>
+    <div class="group">
+      <span class="glabel g-cap">LEGENDAR &amp; ENTREGAR</span>
+      <button class="chip green" data-local="captions_srt">09 SRT ●</button>
+      <button class="chip" data-prompt="captions_overlay">10 Overlay</button>
+      <button class="chip green" data-local="qc">11 QC ●</button>
+    </div>
+  </section>
+
+  <section class="search-bar">
+    <input id="search-input" type="text" placeholder="Buscar na fala, notas ou imagem (sem IA)…" />
+    <button id="btn-search" class="chip">Buscar</button>
+  </section>
+  <div id="search-results" class="search-results"></div>
+
+  <div id="progress-wrap" class="progress" style="display:none">
+    <div id="progress-fill" class="fill"></div>
+    <div id="progress-text" class="ptext"></div>
+  </div>
+
+  <main id="chat-log" class="chat-log"></main>
+
+  <footer class="composer">
+    <textarea id="chat-input" rows="2" placeholder="Peça um corte, legenda, QC… (⌘/Ctrl+Enter)"></textarea>
+    <div class="composer-actions">
+      <button id="btn-stop" class="chip">Parar</button>
+      <button id="btn-send" class="chip primary">Enviar</button>
+    </div>
+  </footer>
+
+  <script src="bundle.js"></script>
+</body>
+</html>

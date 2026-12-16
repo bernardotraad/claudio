@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "claudio"
+version = "2.0.0"
+description = "Cláudio, o Editor v2 — daemon local, Timeline IR tipado, plugin UXP nativo para Premiere Pro 25.6+ e MCP enxuto"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Bernardo Traad" }]
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7,<3",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "mcp>=1.27,<2",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "xxhash>=3.4",
+    "truststore>=0.9",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+stt = [
+    "faster-whisper>=1.1",
+    "mlx-whisper; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+vision = [
+    "onnxruntime",
+    "huggingface_hub",
+    "tokenizers",
+    "opencv-python-headless",
+    "sherpa-onnx",
+]
+cuda = [
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12>=9,<10",
+]
+motion = [
+    "playwright>=1.45",
+]
+anthropic = [
+    "anthropic>=0.40",
+]
+all = [
+    "claudio[stt,vision,motion,anthropic]",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+claudio = "claudio.cli:main"
+claudio-mcp = "claudio.daemon.mcp_server:main"
+claudio-daemon = "claudio.daemon.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/claudio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

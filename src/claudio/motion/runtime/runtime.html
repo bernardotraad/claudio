@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg: transparent; --accent: #4ea1ff; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%;
+    background: transparent !important;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  #stage {
+    position: relative;
+    overflow: hidden;
+    background: transparent;
+  }
+  /* CLAUDIO_FONTS_CSS */
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>/* CLAUDIO_KIT_JS */</script>
+<script>
+const stage = document.getElementById("stage");
+stage.style.width = W + "px";
+stage.style.height = H + "px";
+
+/* CLAUDIO_PROGRAM_JS */
+
+window.seek = typeof seek === "function" ? seek : function () {};
+window.DUR = typeof DUR !== "undefined" ? DUR : 4.0;
+Promise.race([
+  new Promise((r) => setTimeout(r, 8000)),
+  Promise.all([
+    document.fonts ? document.fonts.ready : Promise.resolve(),
+    ...[...document.images].map((i) => (i.complete ? 1 : new Promise((r) => (i.onload = i.onerror = r)))),
+  ]),
+]).then(() => {
+  window.seek(+Q.get("t") || 0);
+  window.ready = true;
+});
+</script>
+</body>
+</html>

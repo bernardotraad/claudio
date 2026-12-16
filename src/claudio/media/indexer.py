@@ -1,0 +1,298 @@
+"""claudio.media.indexer — unified single-pipeline media indexer + verified card offload (xxHash64)."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from claudio import config
+from claudio.media import stt as stt_mod
+from claudio.media.fingerprint import content_id, full_xxhash64
+from claudio.media.probe import MediaInfo, detect_color_profile, find_local_proxy, list_media_files, probe_media
+from claudio.media.store import JobStore
+
+SR = 16000
+HOP = 0.02
+QFPS = 4
+THUMB_STEP = 2.0
+THUMB_W = 256
+
+
+def _analyze_audio(source_path: str, blob_dir: Path, info: MediaInfo) -> tuple[dict[str, Any] | None, np.ndarray | None]:
+    if not info.audio_streams:
+        return None, None
+    pcm = blob_dir / "a16.pcm"
+    wav = blob_dir / "a16.wav"
+    if not pcm.is_file():
+        config.run_cmd([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", source_path,
+            "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", str(pcm),
+        ])
+    x = np.fromfile(pcm, np.int16).astype(np.float32) / 32768.0
+    hop = int(SR * HOP)
+    n = len(x) // hop
+    if n < 1:
+        return None, None
+    fr = x[: n * hop].reshape(n, hop)
+    rms = np.sqrt((fr ** 2).mean(1) + 1e-12)
+    db = (20.0 * np.log10(rms + 1e-9)).astype(np.float32)
+    peak = np.abs(fr).max(1)
+    np.save(blob_dir / "rms_db.npy", db)
+    floor = float(np.percentile(db, 10))
+    thr = max(floor + 10.0, -50.0)
+    loud = db > thr
+    sil, i = [], 0
+    while i < n:
+        if not loud[i]:
+            j = i
+            while j < n and not loud[j]:
+                j += 1
+            if (j - i) * HOP >= 0.4:
+                sil.append([round(i * HOP, 2), round(j * HOP, 2)])
+            i = j
+        else:
+            i += 1
+    # Lightweight wav for STT tools
+    if not wav.is_file():
+        import wave
+        with wave.open(str(wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SR)
+            wf.writeframes(pcm.read_bytes())
+    return {
+        "noise_floor_db": round(floor, 1),
+        "silence_threshold_db": round(thr, 1),
+        "peak_db": round(float(20.0 * np.log10(peak.max() + 1e-9)), 1),
+        "clipped_ms": int((peak > 0.995).sum() * HOP * 1000),
+        "silences": sil,
+        "speech_ratio": round(float(loud.mean()), 3),
+    }, db
+
+
+def _phase_shift(a: np.ndarray, b: np.ndarray) -> tuple[int, int, float]:
+    win = np.outer(np.hanning(a.shape[0]), np.hanning(a.shape[1]))
+    A, B = np.fft.fft2(a * win), np.fft.fft2(b * win)
+    R = A * np.conj(B)
+    r = np.fft.ifft2(R / (np.abs(R) + 1e-9)).real
+    y, x = np.unravel_index(np.argmax(r), r.shape)
+    if y > a.shape[0] // 2:
+        y -= a.shape[0]
+    if x > a.shape[1] // 2:
+        x -= a.shape[1]
+    return int(x), int(y), float(r.max())
+
+
+def _analyze_picture(source_path: str, blob_dir: Path, info: MediaInfo) -> dict[str, Any] | None:
+    if not info.has_video or info.is_still or info.width <= 0:
+        return None
+    qw = 320
+    qh = max(2, int(round(qw * info.height / info.width / 2)) * 2)
+    tw = THUMB_W
+    th = max(2, int(round(tw * info.height / info.width / 2)) * 2)
+    qraw = blob_dir / "q.gray"
+    craw = blob_dir / "thumbs.rgb"
+    hw = ["-hwaccel", "videotoolbox"] if config.IS_MAC else []
+    config.run_cmd([
+        "ffmpeg", "-y", "-loglevel", "error", *hw, "-i", source_path,
+        "-filter_complex",
+        f"[0:v:0]split=2[a][b];[a]fps={QFPS},scale={qw}:{qh}:flags=area,format=gray[q];"
+        f"[b]fps=1/{THUMB_STEP}:round=near,scale={tw}:{th}:flags=area,format=rgb24[c]",
+        "-map", "[q]", "-f", "rawvideo", str(qraw),
+        "-map", "[c]", "-f", "rawvideo", str(craw),
+    ])
+    q = np.fromfile(qraw, np.uint8)
+    q = q[: (len(q) // (qw * qh)) * qw * qh].reshape(-1, qh, qw).astype(np.float32)
+    qraw.unlink(missing_ok=True)
+    rows, cuts = [], []
+    prev = None
+    prev_full = None
+    for i, f in enumerate(q):
+        lap = -4 * f[1:-1, 1:-1] + f[:-2, 1:-1] + f[2:, 1:-1] + f[1:-1, :-2] + f[1:-1, 2:]
+        small = f[::2, ::2]
+        dx, dy, conf = _phase_shift(prev, small) if prev is not None else (0, 0, 1.0)
+        if prev_full is not None:
+            mad = float(np.abs(f - prev_full).mean())
+            if mad > 28.0:
+                cuts.append(round(i / QFPS, 3))
+        prev = small
+        prev_full = f
+        rows.append((i / QFPS, float(lap.var()), float(f.mean()), float((f > 250).mean()), float((f < 6).mean()), dx * 2, dy * 2, conf))
+    m = np.array(rows, np.float32) if rows else np.zeros((0, 8), np.float32)
+    np.save(blob_dir / "q.npy", m)
+    return {
+        "cuts_sec": cuts,
+        "samples": len(m),
+        "thumb_size": [tw, th],
+        "luma_mean": round(float(m[:, 2].mean()), 1) if len(m) else 0.0,
+    }
+
+
+def index_clip(
+    path: str | Path,
+    store: JobStore,
+    *,
+    language: str = "pt",
+    vocabulary: str | None = None,
+    force: bool = False,
+    skip_stt: bool = False,
+    stt_engine: str | None = None,
+    progress: Callable[[str, float], None] = lambda *_: None,
+) -> dict[str, Any]:
+    """Index a single media clip into JobStore (idempotent by content_id)."""
+    lp = config.local_path(str(path))
+    cid = content_id(lp)
+    existing = store.get_clip(cid)
+    if existing and existing["indexed_at"] and not force:
+        return existing
+
+    progress("probe", 0.05)
+    info = probe_media(lp, cid=cid)
+    proxy = store.get_proxy(lp) or find_local_proxy(lp)
+    source = proxy if (proxy and os.path.isfile(proxy)) else lp
+    bdir = store.blob_dir(cid)
+
+    progress("audio", 0.15)
+    audio_meta, rms_db = _analyze_audio(source, bdir, info)
+
+    progress("picture", 0.45)
+    pic_meta = _analyze_picture(source, bdir, info)
+
+    if info.has_video and not info.is_still:
+        from claudio.media.visual import grab_many
+        try:
+            sample = [im for _, im in grab_many(source, info.duration * 0.1, info.duration * 0.9, 4, 320)]
+            info = info.model_copy(update={"color": detect_color_profile(info, sample)})
+        except Exception:
+            pass
+
+    speech_meta = None
+    eng = None
+    stt_err = None
+    if not skip_stt and audio_meta and (bdir / "a16.wav").is_file():
+        progress("speech", 0.75)
+        try:
+            res = stt_mod.transcribe(bdir / "a16.wav", language=language, vocabulary=vocabulary, engine=stt_engine)
+            words = res["words"]
+            if rms_db is not None:
+                words = stt_mod.align_words_to_voice(words, rms_db, HOP, audio_meta["silence_threshold_db"])
+            store.replace_words(cid, words)
+            eng = res["engine"]
+            stt_err = res.get("stt_error")
+            speech_meta = {"language": res["language"], "n_words": len(words), "text_preview": res["text"][:300]}
+        except Exception as e:
+            stt_err = str(e)[:200]
+
+    store.upsert_clip(
+        info,
+        audio=audio_meta,
+        picture=pic_meta,
+        speech=speech_meta,
+        stt_engine=eng,
+        stt_error=stt_err,
+        indexed=True,
+    )
+    progress("done", 1.0)
+    return store.get_clip(cid) or {}
+
+
+def index_folder(
+    folder: str | Path,
+    store: JobStore,
+    *,
+    language: str = "pt",
+    vocabulary: str | None = None,
+    force: bool = False,
+    skip_stt: bool = False,
+    progress: Callable[[str, float, str], None] = lambda *_: None,
+) -> dict[str, Any]:
+    """Index every media clip in `folder` using the unified SQLite job tracker."""
+    files = list_media_files(folder)
+    job_id = f"idx-{uuid.uuid4().hex[:8]}"
+    store.upsert_job(job_id, "index", "running", 0.0, "starting", f"0/{len(files)} clipes", {"folder": str(folder)})
+    done = 0
+    errors: list[str] = []
+    try:
+        for i, f in enumerate(files):
+            nm = os.path.basename(f)
+            frac = i / max(len(files), 1)
+            store.upsert_job(job_id, "index", "running", frac, nm, f"{i}/{len(files)} · {nm}")
+            progress("index", frac, nm)
+            try:
+                index_clip(f, store, language=language, vocabulary=vocabulary, force=force, skip_stt=skip_stt)
+                done += 1
+            except Exception as e:
+                errors.append(f"{nm}: {e}")
+        result = {"indexed": done, "total": len(files), "errors": errors, "db": str(store.db_path)}
+        store.upsert_job(job_id, "index", "done", 1.0, "done", f"{done}/{len(files)} clipes", result=result)
+        return result
+    except Exception as e:
+        store.upsert_job(job_id, "index", "error", done / max(len(files), 1), "error", str(e), error=str(e))
+        raise
+
+
+def ingest_card(
+    card: str | Path,
+    job_root: str | Path,
+    *,
+    camera: str | None = None,
+    dry_run: bool = False,
+    progress: Callable[[float, str], None] = lambda *_: None,
+) -> dict[str, Any]:
+    """Verified xxHash64 offload from camera card into profile folders. Never overwrites, never touches card."""
+    src_root = Path(config.local_path(str(card)))
+    if not src_root.is_dir():
+        raise FileNotFoundError(src_root)
+    cam_name = camera or src_root.name or "CAM"
+    dest_vid = config.profile_folder("brutos", job_root) / cam_name
+    dest_aud = config.profile_folder("audio", job_root)
+    dest_pho = config.profile_folder("fotos", job_root)
+
+    plan: list[tuple[Path, Path]] = []
+    for dp, _, fn in os.walk(src_root):
+        for f in sorted(fn):
+            if f.startswith("._") or f.startswith("."):
+                continue
+            p = Path(dp) / f
+            ext = p.suffix.lower()
+            if ext in config.VIDEO_EXT or ext == ".xml":
+                plan.append((p, dest_vid / f))
+            elif ext in config.AUDIO_EXT:
+                plan.append((p, dest_aud / f))
+            elif ext in config.STILL_EXT or ext in (".cr3", ".arw", ".dng", ".raw"):
+                plan.append((p, dest_pho / f))
+
+    if dry_run:
+        return {"dry_run": True, "files": len(plan), "sample": [{"src": str(a), "dst": str(b)} for a, b in plan[:20]]}
+
+    copied, skipped, verified = [], [], 0
+    for idx, (src, dst) in enumerate(plan):
+        progress(idx / max(len(plan), 1), src.name)
+        src_hash = full_xxhash64(src)
+        target = dst
+        if target.exists():
+            if full_xxhash64(target) == src_hash:
+                skipped.append(str(target))
+                continue
+            n = 2
+            while target.exists():
+                target = dst.parent / f"CARD_{n}" / dst.name
+                n += 1
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".part")
+        shutil.copy2(src, tmp)
+        dst_hash = full_xxhash64(tmp)
+        if dst_hash != src_hash:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"Falha de verificação xxHash64 em {src.name}")
+        os.replace(tmp, target)
+        copied.append(str(target))
+        verified += 1
+    progress(1.0, "concluído")
+    return {"copied": len(copied), "skipped_identical": len(skipped), "verified": verified, "files": copied}

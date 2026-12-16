@@ -1,0 +1,306 @@
+"""claudio.daemon.app — Unified hot FastAPI + WebSocket daemon (127.0.0.1:7788).
+
+Serves:
+  - /ws/premiere        UXP Premiere Pro DOM bridge
+  - /ws/panel           UXP Panel UI (live state, progress, chat, typed artifacts)
+  - /api/state          Live Premiere state + active profile + jobs
+  - /api/premiere/rpc   Internal RPC endpoint used by the stdio MCP server
+  - /api/search         Instant FTS5 + logs search (zero cold start!)
+  - /api/actions/{act}  Deterministic zero-AI panel actions
+  - /api/chat/*         Integrated chat with typed artifact events
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from claudio import __version__, config
+from claudio.daemon.chat import ChatSession
+from claudio.daemon.premiere_hub import PremiereHub
+from claudio.dsp import autocut, cleanup, multicam, qc, sfx, stereo
+from claudio.knowledge import recipes
+from claudio.media import clip_search, indexer
+from claudio.media.store import JobStore
+from claudio.motion import captions_render
+from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
+
+
+class RpcBody(BaseModel):
+    method: str
+    params: dict[str, Any] = {}
+    timeout: float = 60.0
+
+
+class SearchBody(BaseModel):
+    job_root: str
+    query: str
+    kind: str = "all"
+    limit: int = 20
+
+
+class ChatSendBody(BaseModel):
+    text: str
+    model: str | None = None
+    job_root: str | None = None
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="Cláudio v2 Daemon", version=__version__)
+    hub = PremiereHub()
+    chat = ChatSession(hub)
+    app.state.hub = hub
+    app.state.chat = chat
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "version": __version__,
+            "premiere_connected": hub.is_premiere_connected,
+            "sequence": hub.state.get("sequence"),
+        }
+
+    @app.get("/api/state")
+    async def get_state() -> dict[str, Any]:
+        return {
+            "premiere": hub.state,
+            "profile": config.load_profile().model_dump(),
+            "recipes": recipes.listing(),
+            "artifacts": hub.artifacts[-20:],
+        }
+
+    @app.websocket("/ws/premiere")
+    async def ws_premiere(ws: WebSocket) -> None:
+        await hub.attach_premiere(ws)
+        try:
+            while True:
+                msg = await ws.receive_json()
+                await hub.handle_premiere_message(msg)
+        except WebSocketDisconnect:
+            await hub.detach_premiere(ws)
+
+    @app.websocket("/ws/panel")
+    async def ws_panel(ws: WebSocket) -> None:
+        await hub.attach_panel(ws)
+        try:
+            while True:
+                msg = await ws.receive_json()
+                if msg.get("type") == "ping":
+                    await ws.send_json({"type": "pong"})
+        except WebSocketDisconnect:
+            hub.detach_panel(ws)
+
+    @app.post("/api/premiere/rpc")
+    async def premiere_rpc(body: RpcBody) -> dict[str, Any]:
+        try:
+            result = await hub.call_premiere(body.method, body.params, timeout=body.timeout)
+            return {"ok": True, "result": result}
+        except ConnectionError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/search")
+    async def api_search(body: SearchBody) -> dict[str, Any]:
+        store = JobStore(body.job_root)
+        if body.kind == "visual":
+            hits = await asyncio.to_thread(clip_search.search_visual, store, body.query, body.limit)
+            return {"query": body.query, "visual": hits}
+        return {
+            "query": body.query,
+            "speech": store.search_speech(body.query, limit=body.limit),
+            "logs": store.search_logs(body.query, limit=body.limit),
+        }
+
+    @app.post("/api/actions/{action}")
+    async def api_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        job_root = payload.get("job_root") or (
+            str(config.job_of(hub.state["project"])) if hub.state.get("project") else None
+        )
+
+        if action == "index":
+            if not job_root:
+                raise HTTPException(400, "job_root obrigatório")
+            folder = payload.get("folder") or str(config.raw_folder_of(job_root))
+            store = JobStore(job_root)
+            loop = asyncio.get_running_loop()
+
+            def _prog(stage: str, frac: float, label: str) -> None:
+                asyncio.run_coroutine_threadsafe(hub.emit_progress("index", frac, label), loop)
+
+            res = await asyncio.to_thread(
+                indexer.index_folder,
+                folder, store,
+                language=payload.get("language", "pt"),
+                vocabulary=payload.get("vocabulary"),
+                skip_stt=bool(payload.get("skip_stt", False)),
+                progress=_prog,
+            )
+            await hub.emit_progress("index", 1.0, f"{res['indexed']}/{res['total']} clipes", state="done")
+            return {"ok": True, **res}
+
+        if action == "qc":
+            xml = payload.get("xml_path")
+            if not xml:
+                raise HTTPException(400, "xml_path obrigatório")
+            ir = read_fcp7(xml)
+            return {"ok": True, **qc.qc_timeline(ir, platform=payload.get("platform"))}
+
+        if action == "stereo":
+            xml = payload.get("xml_path")
+            if not xml:
+                raise HTTPException(400, "xml_path obrigatório")
+            ir = read_fcp7(xml)
+            new_ir, rep = stereo.apply_stereo_fix(ir, normalize=bool(payload.get("normalize", False)))
+            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (estéreo)")
+            exp = write_fcp7(new_ir, out)
+            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+            return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+        if action == "sfx":
+            xml = payload.get("xml_path")
+            if not xml:
+                raise HTTPException(400, "xml_path obrigatório")
+            ir = read_fcp7(xml)
+            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (com SFX)")
+            words = captions_render.timeline_words(ir, JobStore(job_root)) if job_root else None
+            new_ir, rep = sfx.apply_sfx(ir, words=words, dest_dir=out.parent / "claudio_sfx")
+            exp = write_fcp7(new_ir, out)
+            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+            return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+        if action == "flatten":
+            xml = payload.get("xml_path")
+            if not xml:
+                raise HTTPException(400, "xml_path obrigatório")
+            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (sem aninhadas)")
+            res = flatten_fcp7(xml, out)
+            art = await hub.emit_artifact({"kind": "sequence_xml", "label": res["sequence"], "path": res["nle_path"]})
+            return {"ok": True, **res, "artifact": art}
+
+        if action == "clean_speech":
+            xml = payload.get("xml_path")
+            if not xml or not job_root:
+                raise HTTPException(400, "xml_path e job_root obrigatórios")
+            ir = read_fcp7(xml)
+            store = JobStore(job_root)
+            F = ir.fps_float
+            spans = []
+            for c in sorted((x for x in ir.audio_clips() if x.track_index == 1 and x.enabled), key=lambda x: x.tl_in_f):
+                rec = store.get_clip_by_path(c.path)
+                if not rec:
+                    continue
+                tl_s = c.tl_in_f / F
+                ws = [
+                    {"w": w["w"], "s": tl_s + (w["s"] - c.src_in_s), "e": tl_s + (w["e"] - c.src_in_s)}
+                    for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_out_s)
+                ]
+                if ws:
+                    spans.append({"a": tl_s, "b": c.tl_out_f / F, "words": ws, "path": c.path, "off": c.src_in_s - tl_s})
+            new_ir, rep = cleanup.apply_clean_speech(ir, spans, pace=payload.get("pace", "apertado"), zoom=bool(payload.get("zoom", False)))
+            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (limpo)")
+            exp = write_fcp7(new_ir, out)
+            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+            return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+        if action == "captions_srt":
+            xml = payload.get("xml_path")
+            if not xml or not job_root:
+                raise HTTPException(400, "xml_path e job_root obrigatórios")
+            ir = read_fcp7(xml)
+            store = JobStore(job_root)
+            out_srt = config.profile_folder("legendas", job_root) / f"{ir.name}.srt"
+            res = captions_render.make_srt_from_ir(ir, store, out_srt, style=payload.get("style", "social"))
+            art = await hub.emit_artifact({"kind": "srt", "label": out_srt.name, "path": res["srt"]})
+            return {"ok": True, **res, "artifact": art}
+
+        if action == "multicam_sync":
+            cams = payload.get("cameras") or {}
+            ir, rep = await asyncio.to_thread(
+                multicam.sync_cameras_to_ir,
+                cams,
+                external_audio=payload.get("external_audio"),
+                proxies=payload.get("proxies"),
+                labels=payload.get("labels"),
+            )
+            out = payload.get("out_xml") or str(config.profile_folder("projeto", job_root or ".") / "claudio_sync.xml")
+            exp = write_fcp7(ir, out)
+            art = await hub.emit_artifact({"kind": "sequence_xml", "label": ir.name, "path": exp["nle_path"]})
+            return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+        if action == "autocut":
+            xml = payload.get("xml_path")
+            cameras = payload.get("cameras") or {}
+            mics = payload.get("mics") or {}
+            if not xml or not cameras or not mics:
+                raise HTTPException(400, "xml_path, cameras e mics obrigatórios")
+            ir = read_fcp7(xml)
+            new_ir, rep = await asyncio.to_thread(
+                autocut.apply_autocut,
+                ir,
+                cameras,
+                mics,
+                min_hold=float(payload.get("min_hold", 2.0)),
+                max_hold=float(payload.get("max_hold", 12.0)),
+                margin_db=float(payload.get("margin_db", 6.0)),
+            )
+            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (corte automático)")
+            exp = write_fcp7(new_ir, out)
+            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+            return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+        if action == "open_in_source":
+            res = await hub.call_premiere("openInSource", payload)
+            return {"ok": True, **res}
+
+        if action == "apply_artifact":
+            kind = payload.get("kind")
+            path = payload.get("path")
+            if kind == "sequence_xml":
+                res = await hub.call_premiere("importXml", {"path": path})
+            elif kind == "overlay_mov":
+                res = await hub.call_premiere("placeOverlay", {"path": path, "at_s": payload.get("at_s", 0.0)})
+            elif kind == "srt":
+                res = await hub.call_premiere("addCaptionTrack", {"path": path})
+            elif kind == "mogrt_plan":
+                res = await hub.call_premiere("placeMogrts", {"plan_path": path})
+            else:
+                raise HTTPException(400, f"Tipo de artefato desconhecido: {kind}")
+            return {"ok": True, **res}
+
+        raise HTTPException(404, f"Ação desconhecida: {action}")
+
+    @app.post("/api/chat/send")
+    async def chat_send(body: ChatSendBody) -> dict[str, Any]:
+        return await chat.send(body.text, model=body.model, job_root=body.job_root)
+
+    @app.post("/api/chat/reset")
+    async def chat_reset() -> dict[str, Any]:
+        chat.reset()
+        await hub.broadcast_panel({"type": "chat_reset"})
+        return {"ok": True}
+
+    @app.post("/api/chat/stop")
+    async def chat_stop() -> dict[str, Any]:
+        await chat.stop()
+        return {"ok": True}
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    import uvicorn
+
+    port = int(config.env("PORT", "7788"))
+    uvicorn.run("claudio.daemon.app:app", host="127.0.0.1", port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
