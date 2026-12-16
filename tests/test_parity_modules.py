@@ -206,7 +206,11 @@ def test_mogrt_jsx_generation_and_slowmo_plan_and_workers(tmp_path: Path):
 def test_package_uxp_ccx(tmp_path: Path):
     res = install.package_uxp_ccx(tmp_path / "claudio-v2.ccx")
     ccx = Path(res["ccx"])
+    pid = res["plugin_id"]
     assert ccx.is_file()
     with zipfile.ZipFile(ccx) as zf:
         names = set(zf.namelist())
-        assert "manifest.json" in names and "index.html" in names
+        assert f"{pid}/" in names
+        assert f"{pid}/manifest.json" in names
+        assert f"{pid}/index.html" in names
+        assert all(info.compress_type == zipfile.ZIP_STORED for info in zf.infolist())

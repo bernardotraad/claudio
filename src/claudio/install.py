@@ -1,6 +1,7 @@
 """claudio.install — UXP plugin .ccx packager and macOS LaunchAgent / Windows autostart installer."""
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import shutil
@@ -19,23 +20,48 @@ def repo_uxp_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "uxp-premiere"
 
 
-def package_uxp_ccx(out_ccx: str | Path | None = None) -> dict[str, Any]:
-    """Build uxp-premiere/dist and package it into a standard .ccx archive for Premiere Pro 25.6+."""
+def package_uxp_ccx(out_ccx: str | Path | None = None, rebuild: bool = False) -> dict[str, Any]:
+    """Build uxp-premiere/dist and package it into an Adobe UPIA-compatible .ccx archive (ZIP_STORED, <pluginId>/ root)."""
     uxp_dir = repo_uxp_dir()
     dist_dir = uxp_dir / "dist"
-    if not (dist_dir / "manifest.json").is_file():
+    if rebuild or not (dist_dir / "manifest.json").is_file():
         npm = shutil.which("npm")
         if not npm:
             raise RuntimeError("npm não encontrado para compilar uxp-premiere")
         config.run_cmd([npm, "--prefix", str(uxp_dir), "run", "build"])
+    manifest = json.loads((dist_dir / "manifest.json").read_text(encoding="utf-8"))
+    plugin_id = str(manifest["id"]).strip()
     out = Path(out_ccx) if out_ccx else (uxp_dir / "claudio-v2-premiere.ccx")
     out.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in sorted(dist_dir.rglob("*")):
-            if f.is_file():
-                zf.write(f, f.relative_to(dist_dir))
+
+    prefix = f"{plugin_id}/"
+    files = sorted(f for f in dist_dir.rglob("*") if f.is_file() and not f.name.startswith("."))
+    dirs = {prefix}
+    for f in files:
+        rel_parts = f.relative_to(dist_dir).as_posix().split("/")
+        for k in range(1, len(rel_parts)):
+            dirs.add(prefix + "/".join(rel_parts[:k]) + "/")
+
+    entries: list[tuple[str, bytes | None]] = [(d, None) for d in dirs] + [
+        (prefix + f.relative_to(dist_dir).as_posix(), f.read_bytes()) for f in files
+    ]
+    entries.sort(key=lambda item: item[0])
+
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as zf:
+        for arcname, data in entries:
+            zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.create_system = 3  # Unix
+            zi.compress_type = zipfile.ZIP_STORED
+            if data is None:
+                zi.external_attr = (0o040755 << 16) | 0x10
+                zf.writestr(zi, b"")
+            else:
+                zi.external_attr = (0o100644 << 16) | 0x20
+                zf.writestr(zi, data)
+
     return {
         "ccx": str(out),
+        "plugin_id": plugin_id,
         "manifest": str(dist_dir / "manifest.json"),
         "how_to_install": (
             f"macOS: abra {out} (duplo clique ou `open {out}`) para instalar via Creative Cloud, "
