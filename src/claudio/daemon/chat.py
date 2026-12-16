@@ -161,6 +161,8 @@ def providers_status() -> dict[str, Any]:
             "anthropic_api_key": anth_key,
         },
         "ollama_alive": ol_alive,
+        "active_provider": str(config.env("CHAT_PROVIDER", "claude")),
+        "active_model": str(config.env("CHAT_MODEL", "sonnet")),
     }
 
 
@@ -302,6 +304,11 @@ class ChatSession:
         prov = (provider or self.provider or "claude").strip().lower()
         mdl = model or self.model or PROVIDER_MODELS.get(prov, [{"id": "sonnet"}])[0]["id"]
         self.provider, self.model = prov, mdl
+        try:
+            config.set_setting("chat_provider", prov)
+            config.set_setting("chat_model", mdl)
+        except OSError:
+            pass
         self._cancel_event = asyncio.Event()
         self.history.append({"role": "user", "text": text})
         await self.hub.broadcast_panel({"type": "chat_user", "text": text})

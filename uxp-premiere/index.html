@@ -185,12 +185,16 @@
     <div class="composer-top">
       <div class="pickers">
         <select id="provider-select" class="select" title="Provedor de IA">
-          <option value="claude">Claude</option>
+          <option value="claude" selected>Claude</option>
           <option value="gemini">Gemini</option>
           <option value="openai">ChatGPT</option>
           <option value="ollama">Ollama 3060</option>
         </select>
-        <select id="model-select" class="select" title="Modelo"></select>
+        <select id="model-select" class="select" title="Modelo">
+          <option value="sonnet" selected>Sonnet (padrão)</option>
+          <option value="opus">Opus (máximo)</option>
+          <option value="haiku">Haiku (rápido)</option>
+        </select>
       </div>
       <div id="btn-reset" class="btn subtle" role="button" tabindex="0" title="Nova conversa">Nova</div>
     </div>

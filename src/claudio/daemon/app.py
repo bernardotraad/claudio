@@ -56,6 +56,11 @@ class KeysBody(BaseModel):
     anthropic_api_key: str | None = None
 
 
+class ProviderSelectBody(BaseModel):
+    provider: str
+    model: str
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="Cláudio v2 Daemon", version=__version__)
     hub = PremiereHub()
@@ -90,6 +95,14 @@ def create_app() -> FastAPI:
     async def api_save_keys(body: KeysBody) -> dict[str, Any]:
         saved = save_keys(body.model_dump(exclude_unset=True))
         return {"ok": True, "keys_set": saved, **(await asyncio.to_thread(providers_status))}
+
+    @app.post("/api/providers/select")
+    async def api_select_provider(body: ProviderSelectBody) -> dict[str, Any]:
+        config.set_setting("chat_provider", body.provider.strip().lower())
+        config.set_setting("chat_model", body.model.strip())
+        chat.provider = body.provider.strip().lower()
+        chat.model = body.model.strip()
+        return {"ok": True, "active_provider": chat.provider, "active_model": chat.model}
 
     @app.websocket("/ws/premiere")
     async def ws_premiere(ws: WebSocket) -> None:

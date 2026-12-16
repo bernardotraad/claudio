@@ -49,6 +49,9 @@ let currentProject: string | null = null;
 let currentSequence: string | null = null;
 let currentSearchKind = "all";
 let providersCache: ProviderInfo[] = [];
+let selectedProvider = "claude";
+let selectedModel = "sonnet";
+let syncedSavedProvider = false;
 let premiereWs: WebSocket | null = null;
 let panelWs: WebSocket | null = null;
 let activityStartMs: number | null = null;
@@ -280,19 +283,59 @@ function appendArtifactCard(artifact: { id?: string; kind: string; label: string
   log.scrollTop = log.scrollHeight;
 }
 
-function populateModelsForProvider(provId: string) {
+function selectOptionSafely(sel: HTMLSelectElement, wantValue: string) {
+  let idx = 0;
+  for (let i = 0; i < sel.options.length; i++) {
+    const match = sel.options[i].value === wantValue;
+    sel.options[i].selected = match;
+    if (match) idx = i;
+  }
+  if (sel.options.length > 0) {
+    sel.options[idx].selected = true;
+    sel.selectedIndex = idx;
+    sel.value = sel.options[idx].value;
+  }
+}
+
+function persistSelection(prov: string, mdl: string, pushToDaemon = true) {
+  selectedProvider = prov;
+  selectedModel = mdl;
+  try {
+    localStorage.setItem("claudio_provider", prov);
+    localStorage.setItem("claudio_model", mdl);
+  } catch { /* ignore storage restrictions */ }
+  if (pushToDaemon) {
+    fetch(`${DAEMON_HTTP}/api/providers/select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: prov, model: mdl }),
+    }).catch(() => {});
+  }
+}
+
+function populateModelsForProvider(provId: string, preferredModel?: string) {
   const found = providersCache.find((p) => p.id === provId);
   const models = found?.models || DEFAULT_MODELS[provId] || DEFAULT_MODELS.claude;
   const sel = $("#model-select") as HTMLSelectElement;
-  const prev = sel.value;
-  sel.innerHTML = "";
-  for (const m of models) {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    opt.textContent = m.label;
-    sel.appendChild(opt);
+  const want = (preferredModel && models.some((m) => m.id === preferredModel))
+    ? preferredModel
+    : (models.some((m) => m.id === selectedModel) ? selectedModel : models[0].id);
+
+  // Avoid clearing <select> in Adobe UXP if options already match (prevents blank label flash)
+  const curIds = Array.from(sel.options).map((o) => o.value).join("|");
+  const nextIds = models.map((m) => m.id).join("|");
+  if (curIds !== nextIds) {
+    sel.innerHTML = "";
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label;
+      if (m.id === want) opt.selected = true;
+      sel.appendChild(opt);
+    }
   }
-  if (models.some((m) => m.id === prev)) sel.value = prev;
+  selectOptionSafely(sel, want);
+  selectedModel = sel.value || want;
 }
 
 async function refreshProviders() {
@@ -317,7 +360,17 @@ async function refreshProviders() {
     }
 
     const provSel = $("#provider-select") as HTMLSelectElement;
-    populateModelsForProvider(provSel.value);
+    if (!syncedSavedProvider && data.active_provider) {
+      syncedSavedProvider = true;
+      selectedProvider = String(data.active_provider);
+      selectedModel = String(data.active_model || selectedModel);
+      selectOptionSafely(provSel, selectedProvider);
+      populateModelsForProvider(selectedProvider, selectedModel);
+      persistSelection(selectedProvider, selectedModel, false);
+    } else {
+      selectOptionSafely(provSel, selectedProvider);
+      populateModelsForProvider(selectedProvider, selectedModel);
+    }
 
     // Render Provedores tab
     const box = $("#provider-list");
@@ -572,8 +625,9 @@ async function sendChat(overrideText?: string) {
   if (!text) return;
   if (!overrideText) input.value = "";
   switchTab("chat");
-  const provider = ($("#provider-select") as HTMLSelectElement).value;
-  const model = ($("#model-select") as HTMLSelectElement).value;
+  const provider = ($("#provider-select") as HTMLSelectElement).value || selectedProvider;
+  const model = ($("#model-select") as HTMLSelectElement).value || selectedModel;
+  persistSelection(provider, model, true);
   setActivity(true, `${provider}/${model} · iniciando…`, null);
   try {
     await fetch(`${DAEMON_HTTP}/api/chat/send`, {
@@ -598,7 +652,14 @@ function onActivate(el: HTMLElement, fn: () => void) {
 }
 
 function bindUI() {
-  populateModelsForProvider(($("#provider-select") as HTMLSelectElement).value);
+  const provSel = $("#provider-select") as HTMLSelectElement;
+  const modelSel = $("#model-select") as HTMLSelectElement;
+  try {
+    selectedProvider = localStorage.getItem("claudio_provider") || "claude";
+    selectedModel = localStorage.getItem("claudio_model") || "sonnet";
+  } catch { /* ignore */ }
+  selectOptionSafely(provSel, selectedProvider);
+  populateModelsForProvider(selectedProvider, selectedModel);
 
   document.querySelectorAll<HTMLElement>(".tab").forEach((el) => {
     onActivate(el, () => switchTab(el.dataset.tab || "chat"));
@@ -618,8 +679,13 @@ function bindUI() {
     });
   });
 
-  ($("#provider-select") as HTMLSelectElement).onchange = (e) => {
-    populateModelsForProvider((e.target as HTMLSelectElement).value);
+  provSel.onchange = () => {
+    const p = provSel.value || "claude";
+    populateModelsForProvider(p);
+    persistSelection(p, modelSel.value || selectedModel, true);
+  };
+  modelSel.onchange = () => {
+    persistSelection(provSel.value || selectedProvider, modelSel.value || selectedModel, true);
   };
 
   onActivate($("#btn-send"), () => sendChat());
