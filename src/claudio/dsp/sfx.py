@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import wave
 from pathlib import Path
 from typing import Any
@@ -106,6 +107,87 @@ def _space(ts: list[float], gap: float) -> list[float]:
     return out
 
 
+def _decode_sfx_mono(path: Path, sr: int = SR) -> tuple[np.ndarray, int]:
+    """Decode any SFX file (.wav/.mp3/.aif/.m4a) to float32 mono using loudest channel to avoid phase loss."""
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as w:
+                nch = w.getnchannels()
+                sw = w.getsampwidth()
+                rate = w.getframerate()
+                frames = w.readframes(w.getnframes())
+            if sw == 2 and frames:
+                arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                if nch > 1:
+                    ch = arr[: (len(arr) // nch) * nch].reshape(-1, nch)
+                    loudest = int(np.argmax(np.mean(ch ** 2, axis=0)))
+                    arr = ch[:, loudest]
+                return arr, rate
+        except Exception:
+            pass
+
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "2", "-ar", str(sr), "-f", "f32le", "-"],
+        capture_output=True, check=False,
+    ).stdout
+    if not raw or len(raw) < 8:
+        return np.zeros(0, dtype=np.float32), sr
+    arr = np.frombuffer(raw, dtype=np.float32)
+    ch = arr[: (len(arr) // 2) * 2].reshape(-1, 2)
+    loudest = int(np.argmax(np.mean(ch ** 2, axis=0)))
+    return ch[:, loudest], sr
+
+
+def measure_sfx_attack(path: str | Path) -> dict[str, float]:
+    """Measure real SFX duration, sharp transient onset (attack_s), and energy climax (peak_s).
+
+    Adapted from Cinetic Studio's rhythm.py onset finder (MIT):
+    - Aligns 'pop'/'hit' clips by `attack_s` (eliminating leading silence in custom SFX files).
+    - Aligns 'whoosh'/'riser' clips by `peak_s` so the lead-in naturally precedes the cut.
+    """
+    p = Path(config.local_path(str(path)))
+    x, sr = _decode_sfx_mono(p)
+    if len(x) < max(64, sr // 100):
+        dur = _wav_duration(p) if p.suffix.lower() == ".wav" else 0.5
+        return {"duration_s": round(dur, 4), "attack_s": 0.0, "peak_s": round(dur * 0.5, 4), "peak_db": -60.0}
+
+    dur = len(x) / float(sr)
+    hop = max(1, sr // 1000)  # 1 ms resolution
+    n_win = len(x) // hop
+    blocks = x[: n_win * hop].reshape(n_win, hop)
+    rms = np.sqrt(np.mean(blocks ** 2, axis=1) + 1e-12)
+    # 5 ms smoothing kernel for stable energy envelope
+    k = min(5, max(1, len(rms)))
+    sm = np.convolve(rms, np.ones(k, dtype=np.float32) / k, mode="same")
+
+    peak_idx = int(np.argmax(sm))
+    peak_val = float(sm[peak_idx])
+    peak_db = round(float(20.0 * np.log10(float(np.max(np.abs(x))) + 1e-9)), 1)
+
+    # Positive slope finds the steepest transient onset
+    prev = np.r_[sm[0], sm[:-1]]
+    rise = np.maximum(sm - prev, 0.0)
+    rise_idx = int(np.argmax(rise))
+    # Walk backward from steepest rise to the -30 dB gate to catch the exact transient start
+    gate = max(peak_val * 0.032, 1e-4)  # ~ -30 dB below peak
+    j = rise_idx
+    while j > 0 and sm[j - 1] >= gate:
+        j -= 1
+    # Refine inside the 1 ms window
+    sub = blocks[j]
+    sub_hits = np.flatnonzero(np.abs(sub) >= gate)
+    sample_idx = j * hop + (int(sub_hits[0]) if len(sub_hits) else 0)
+    attack_s = sample_idx / float(sr)
+    peak_s = (peak_idx * hop) / float(sr)
+
+    return {
+        "duration_s": round(dur, 4),
+        "attack_s": round(attack_s, 4),
+        "peak_s": round(peak_s, 4),
+        "peak_db": peak_db,
+    }
+
+
 def _wav_duration(path: Path) -> float:
     with wave.open(str(path)) as w:
         return w.getnframes() / w.getframerate()
@@ -153,11 +235,18 @@ def apply_sfx(
     next_a = max((c.track_index for c in ir.audio_clips()), default=0) + 1
     sfx_clips: list[TimelineClip] = []
     last_end = -1
+    attack_cache: dict[str, dict[str, float]] = {}
 
     for k, (t, kind, path) in enumerate(sorted(events)):
-        dur = _wav_duration(path) if path.suffix.lower() == ".wav" else 0.5
+        key = str(path)
+        if key not in attack_cache:
+            attack_cache[key] = measure_sfx_attack(path)
+        m = attack_cache[key]
+        dur = m["duration_s"]
+        # Whoosh aligns its energy climax (`peak_s`) to the cut; pop aligns its sharp transient (`attack_s`).
+        anchor_s = m["peak_s"] if kind == "whoosh" else m["attack_s"]
         n_f = max(1, int(round(dur * F)))
-        st_f = max(0, int(round((t - PEAK_AT[kind] * dur) * F)))
+        st_f = max(0, int(round((t - anchor_s) * F)))
         if st_f < last_end:
             continue
         last_end = st_f + n_f
@@ -187,4 +276,5 @@ def apply_sfx(
         "pops": sum(1 for c in sfx_clips if c.name == "pop"),
         "sfx_track": f"A{next_a}",
         "levels_db": LEVEL_DB,
+        "measured_attacks": {Path(p).name: v for p, v in attack_cache.items()},
     }

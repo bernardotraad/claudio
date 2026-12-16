@@ -16,7 +16,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from claudio import config
 from claudio.dsp import autocut, captions as cap_dsp
-from claudio.dsp import cleanup, multicam, music, qc, sfx, stereo, takes
+from claudio.dsp import cleanup, master_qc, multicam, music, qc, sfx, stereo, takes
 from claudio.extras import grammar, slowmo
 from claudio.knowledge import bench, clients, learn, recipes
 from claudio.media import clip_search, describe, indexer, people as people_mod, visual
@@ -390,13 +390,29 @@ def premiere_sync_multicam(
 def premiere_qc(
     action: str = "qc",
     xml_path: str | None = None,
+    media_path: str | None = None,
     out_xml: str | None = None,
     platform: str | None = None,
     job_root: str | None = None,
     version: int | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """QC, desaninhamento, câmera lenta RIFE e comparação/adoção. action: 'qc' | 'flatten' | 'compare' | 'adopt' | 'slowmo'."""
+    """QC de timeline/master, ritmo visual, desaninhamento, RIFE e comparação. action: 'qc' | 'master' | 'pace' | 'flatten' | 'compare' | 'adopt' | 'slowmo'."""
+    if action == "master":
+        target = media_path or xml_path
+        if not target:
+            raise ValueError("media_path obrigatório para action='master'")
+        return master_qc.qc_master(target, platform=platform)
+    if action == "pace":
+        target = media_path or xml_path
+        if not target:
+            raise ValueError("media_path obrigatório para action='pace'")
+        pace = master_qc.visual_pace_report(target)
+        pace["suggested_markers"] = [
+            {"op": "add_marker", "at_s": qr["start_s"], "name": "Ritmo baixo", "comment": f"{qr['dur_s']:.1f}s parado"}
+            for qr in pace["quiet_runs"][:5]
+        ]
+        return pace
     if not xml_path:
         raise ValueError("xml_path obrigatório")
     if action == "flatten":
@@ -518,7 +534,7 @@ def overlays(
     duration: float = 4.0,
     codec: str = "png",
 ) -> dict[str, Any]:
-    """Motor próprio de overlays (compatível com motion-designer). action: 'craft_rules' | 'render_html' | 'lower_third' | 'end_card'."""
+    """Motor próprio de overlays RGBA (compatível com motion-designer). action: 'craft_rules' | 'render_html' | 'lower_third' | 'end_card' | 'kinetic' (preset: rise_line|split_word|mark_phrase)."""
     if action == "craft_rules":
         return {"craft_md": renderer.craft_reference()}
     if not out_folder:
@@ -535,6 +551,17 @@ def overlays(
             f"const seekEC = EndCard(stage, {json.dumps({'title': title, 'subtitle': subtitle, 'cta': cta, 'accent': accent, 'dur': duration}, ensure_ascii=False)});\n"
             "function seek(t) { seekEC(t); }\n"
         )
+    elif action == "kinetic":
+        fn_map = {"rise_line": "RiseLine", "split_word": "SplitWord", "mark_phrase": "MarkPhrase"}
+        fn = fn_map.get((preset or "rise_line").lower(), "RiseLine")
+        words_n = len(f"{title} {subtitle}".split())
+        eff_dur = max(float(duration), round(words_n / 3.0 + 0.5, 2))
+        js = (
+            f"const DUR = {eff_dur:.3f};\n"
+            f"const seekK = {fn}(stage, {json.dumps({'title': title, 'subtitle': subtitle, 'accent': accent, 'dur': eff_dur}, ensure_ascii=False)});\n"
+            "function seek(t) { seekK(t); }\n"
+        )
+        duration = eff_dur
     elif action == "render_html":
         if not code:
             raise ValueError("code obrigatório para render_html")
@@ -564,7 +591,12 @@ def audio_tools(
     line: int | None = None,
     fps: str = "24000/1001",
 ) -> dict[str, Any]:
-    """Ferramentas de áudio e locução. action: 'stereo_fix' | 'clean_speech' | 'add_sfx' | 'narration' | 'fix_line' | 'clean_narration_gaps' | 'retime_plan'."""
+    """Ferramentas de áudio e locução. action: 'stereo_fix' | 'clean_speech' | 'add_sfx' | 'mono_check' | 'narration' | 'fix_line' | 'clean_narration_gaps' | 'retime_plan'."""
+    if action == "mono_check":
+        target = audio_path or xml_path
+        if not target:
+            raise ValueError("audio_path obrigatório para mono_check")
+        return master_qc.mono_fold_report(target)
     if action == "narration":
         if not text or not out_path or not voice:
             raise ValueError("narration exige text, out_path (pasta) e voice")

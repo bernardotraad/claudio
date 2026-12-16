@@ -29,10 +29,24 @@
     lin: (u) => u,
     o3: (u) => 1 - Math.pow(1 - clamp(u), 3),
     io3: (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2),
+    arrive: (u) => { u = clamp(u); return u >= 1 ? 1 : 1 - Math.pow(2, -9 * u); },
+    settle: (u) => { u = clamp(u); return u * u * (3 - 2 * u); },
     back: (u) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(clamp(u) - 1, 3) + c1 * Math.pow(clamp(u) - 1, 2); },
     spring: (u) => { u = clamp(u); return 1 - Math.exp(-6.5 * u) * Math.cos(10 * u); },
   };
   const spr = E.spring;
+  const travel = (t, a, b) => E.settle(seg(t, a, b));
+  const arc = (p, p0, p1, p2) => {
+    const u = clamp(p), inv = 1 - u;
+    return [
+      inv * inv * p0[0] + 2 * inv * u * p1[0] + u * u * p2[0],
+      inv * inv * p0[1] + 2 * inv * u * p1[1] + u * u * p2[1],
+    ];
+  };
+  const readingTime = (text) => {
+    const words = String(text || "").trim().split(/\s+/).filter(Boolean).length;
+    return Math.max(1.2, words / 3.0 + 0.5);
+  };
 
   function T(el, o) {
     const parts = [];
@@ -153,5 +167,106 @@
     };
   }
 
-  Object.assign(window, { Q, AR, W, H, SB, ZONES, E, clamp, lerp, seg, spr, T, fade, div, Captions, LowerThird, EndCard });
+  function RiseLine(stage, opts) {
+    const o = Object.assign({ title: "", subtitle: "", accent: "#4ea1ff", position: "center", dur: 3.0 }, opts || {});
+    const lines = String(o.title || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    if (o.subtitle) lines.push(String(o.subtitle).trim());
+    const yPos = o.position === "top" ? ZONES.HEAD.y + ZONES.HEAD.h * 0.5 : o.position === "bottom" ? ZONES.CAP.y : SB.cy;
+    const wrap = div(stage, "cl-rl", `position:absolute;left:${SB.x}px;width:${SB.w}px;top:${yPos}px;transform:translateY(-50%);display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;pointer-events:none;`);
+    const fsMain = Math.round(W * (tall ? 0.072 : 0.048));
+    const fsSub = Math.round(fsMain * 0.52);
+    const items = lines.map((txt, idx) => {
+      const isSub = Boolean(o.subtitle) && idx === lines.length - 1;
+      const mask = div(wrap, "cl-rl-mask", "overflow:hidden;padding:4px 8px;");
+      const el = div(
+        mask,
+        "cl-rl-line",
+        `font:${isSub ? 500 : 700} ${isSub ? fsSub : fsMain}px/1.12 Montserrat,Inter,system-ui,sans-serif;` +
+          `color:${isSub ? "rgba(255,255,255,0.88)" : "#ffffff"};text-shadow:0 4px 22px rgba(0,0,0,0.58);letter-spacing:${isSub ? "0.02em" : "-0.02em"};`
+      );
+      el.textContent = txt;
+      return { el, idx };
+    });
+    return function seekRL(t) {
+      const exitU = E.o3(seg(t, o.dur - 0.35, o.dur));
+      items.forEach(({ el, idx }) => {
+        const uIn = E.arrive(seg(t, idx * 0.11, idx * 0.11 + 0.52));
+        const yIn = lerp(115, 0, uIn);
+        const yOut = lerp(0, -110, exitU);
+        el.style.transform = `translate3d(0, ${yIn + yOut}%, 0)`;
+        el.style.opacity = String(clamp(Math.min(uIn * 1.4, 1 - exitU)));
+      });
+    };
+  }
+
+  function SplitWord(stage, opts) {
+    const o = Object.assign({ title: "", subtitle: "", accent: "#4ea1ff", accentWord: "", position: "center", dur: 3.0 }, opts || {});
+    const words = String(o.title || "").trim().split(/\s+/).filter(Boolean);
+    const want = String(o.accentWord || o.subtitle || "").trim().toLowerCase();
+    const yPos = o.position === "top" ? ZONES.HEAD.y + ZONES.HEAD.h * 0.5 : o.position === "bottom" ? ZONES.CAP.y : SB.cy;
+    const wrap = div(stage, "cl-sw", `position:absolute;left:${SB.x}px;width:${SB.w}px;top:${yPos}px;transform:translateY(-50%);display:flex;flex-wrap:wrap;justify-content:center;align-items:baseline;gap:14px 22px;text-align:center;pointer-events:none;`);
+    const fs = Math.round(W * (tall ? 0.082 : 0.054));
+    const spans = words.map((w, idx) => {
+      const clean = w.replace(/[.,!?;:]/g, "").toLowerCase();
+      const hi = want ? clean === want : idx === words.length - 1;
+      const el = div(
+        wrap,
+        "cl-sw-word",
+        `font:800 ${fs}px/1.06 Montserrat,Inter,system-ui,sans-serif;letter-spacing:-0.025em;` +
+          `color:${hi ? o.accent : "#ffffff"};text-shadow:0 5px 24px rgba(0,0,0,0.62);`
+      );
+      el.textContent = w;
+      return { el, idx };
+    });
+    const step = Math.min(0.11, Math.max(0.055, 0.55 / Math.max(words.length, 1)));
+    return function seekSW(t) {
+      const exitU = E.o3(seg(t, o.dur - 0.32, o.dur));
+      spans.forEach(({ el, idx }) => {
+        const uIn = E.arrive(seg(t, idx * step, idx * step + 0.38));
+        T(el, { y: lerp(42, 0, uIn) + lerp(0, -24, exitU), s: lerp(0.88, 1.0, uIn), o: Math.min(uIn * 1.6, 1 - exitU) });
+      });
+    };
+  }
+
+  function MarkPhrase(stage, opts) {
+    const o = Object.assign({ title: "", subtitle: "", accent: "#4ea1ff", position: "center", dur: 3.2 }, opts || {});
+    const phrase = String(o.title || "").trim();
+    const mark = String(o.subtitle || "").trim();
+    const yPos = o.position === "top" ? ZONES.HEAD.y + ZONES.HEAD.h * 0.5 : o.position === "bottom" ? ZONES.CAP.y : SB.cy;
+    const fs = Math.round(W * (tall ? 0.064 : 0.044));
+    const box = div(stage, "cl-mp", `position:absolute;left:${SB.x}px;width:${SB.w}px;top:${yPos}px;transform:translateY(-50%);text-align:center;font:700 ${fs}px/1.28 Montserrat,Inter,system-ui,sans-serif;color:#ffffff;text-shadow:0 4px 20px rgba(0,0,0,0.62);pointer-events:none;`);
+    let hlBg = null;
+    if (mark && phrase.toLowerCase().includes(mark.toLowerCase())) {
+      const idx = phrase.toLowerCase().indexOf(mark.toLowerCase());
+      const pre = phrase.slice(0, idx);
+      const hit = phrase.slice(idx, idx + mark.length);
+      const post = phrase.slice(idx + mark.length);
+      box.appendChild(document.createTextNode(pre));
+      const span = document.createElement("span");
+      span.style.cssText = "position:relative;display:inline-block;padding:0 12px;";
+      hlBg = document.createElement("span");
+      hlBg.style.cssText = `position:absolute;left:0;right:0;bottom:4px;top:6px;background:${o.accent};border-radius:8px;transform-origin:left center;transform:scaleX(0);z-index:-1;opacity:0.92;`;
+      span.appendChild(hlBg);
+      const fg = document.createElement("span");
+      fg.style.cssText = "position:relative;color:#0b0c10;text-shadow:none;";
+      fg.textContent = hit;
+      span.appendChild(fg);
+      box.appendChild(span);
+      box.appendChild(document.createTextNode(post));
+    } else {
+      box.textContent = phrase;
+    }
+    return function seekMP(t) {
+      const uIn = E.arrive(seg(t, 0.0, 0.42));
+      const uMark = E.arrive(seg(t, 0.32, 0.82));
+      const uOut = E.o3(seg(t, o.dur - 0.35, o.dur));
+      T(box, { y: lerp(26, 0, uIn) + lerp(0, -18, uOut), o: Math.min(uIn * 1.4, 1 - uOut) });
+      if (hlBg) hlBg.style.transform = `scaleX(${uMark.toFixed(4)})`;
+    };
+  }
+
+  Object.assign(window, {
+    Q, AR, W, H, SB, ZONES, E, clamp, lerp, seg, spr, travel, arc, readingTime, T, fade, div,
+    Captions, LowerThird, EndCard, RiseLine, SplitWord, MarkPhrase,
+  });
 })();

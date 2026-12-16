@@ -97,6 +97,96 @@ def _face_share(store: JobStore, clip: dict[str, Any]) -> int | None:
     return round(100 * big / len(ims))
 
 
+def study_motion_and_scale(path: str, duration: float, fps: int = 4, width: int = 240) -> dict[str, Any]:
+    """Study visual motion energy, scale punch-ins (jump zooms), and quiet closing hold (inspired by Cinetic study.py)."""
+    if duration <= 0.5:
+        return {"movimento_mediano": None, "punch_ins_por_min": None, "fechamento_parado_s": None}
+
+    # Probe exact output dimensions BEFORE decoding so FFmpeg and numpy reshape match 100%
+    p = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    try:
+        sw, sh = [int(x) for x in p.splitlines()[0].split(",")[:2]]
+        tw = max(32, (width // 2) * 2)
+        th = max(32, (int(round(tw * sh / max(sw, 1))) // 2) * 2)
+    except Exception:
+        return {"movimento_mediano": None, "punch_ins_por_min": None, "fechamento_parado_s": None}
+
+    r = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-i", path,
+            "-vf", f"fps={fps},scale={tw}:{th}:flags=area,format=gray",
+            "-f", "rawvideo", "-",
+        ],
+        capture_output=True, check=False,
+    )
+    if not r.stdout:
+        return {"movimento_mediano": None, "punch_ins_por_min": None, "fechamento_parado_s": None}
+
+    fsize = tw * th
+    n = len(r.stdout) // fsize if fsize > 0 else 0
+    if n < 3:
+        return {"movimento_mediano": None, "punch_ins_por_min": None, "fechamento_parado_s": None}
+
+    frames = np.frombuffer(r.stdout[: n * fsize], dtype=np.uint8).reshape(n, th, tw)
+    diffs = np.abs(frames[1:].astype(np.int16) - frames[:-1].astype(np.int16)) > 16
+    activity = diffs.mean(axis=(1, 2))
+    mov_med = round(float(np.median(activity)), 4)
+
+    # Quiet closing hold (stationary lockup/end-card tail)
+    quiet_tail_frames = 0
+    for a in reversed(activity):
+        if a < 0.035:
+            quiet_tail_frames += 1
+        else:
+            break
+    quiet_tail_s = round(quiet_tail_frames / float(fps), 2)
+
+    # Punch-in / jump-zoom detection via sparse optical flow + partial affine scale fit
+    punch_ins = 0
+    try:
+        import cv2
+
+        cooldown = 0
+        for i in range(n - 1):
+            if cooldown > 0:
+                cooldown -= 1
+                continue
+            # Only test pairs with a noticeable visual step (potential cut / jump-zoom)
+            if activity[i] < 0.06:
+                continue
+            pts0 = cv2.goodFeaturesToTrack(frames[i], maxCorners=80, qualityLevel=0.05, minDistance=12)
+            if pts0 is None or len(pts0) < 12:
+                continue
+            pts1, st, _ = cv2.calcOpticalFlowPyrLK(frames[i], frames[i + 1], pts0, None, winSize=(31, 31), maxLevel=4)
+            if pts1 is None or st is None:
+                continue
+            ok = st.reshape(-1) == 1
+            if int(ok.sum()) < 10:
+                continue
+            M, inliers = cv2.estimateAffinePartial2D(pts0[ok], pts1[ok], method=cv2.RANSAC, ransacReprojThreshold=3.0)
+            if M is None or inliers is None:
+                continue
+            inlier_ratio = float(inliers.mean())
+            scale = float(np.hypot(M[0, 0], M[0, 1]))
+            rot_deg = abs(float(np.degrees(np.arctan2(M[1, 0], M[0, 0]))))
+            # Clean punch-in/out on same framing: 7%-45% scale jump, nearly zero rotation, strong geometric consensus
+            if inlier_ratio >= 0.55 and rot_deg < 3.5 and (1.07 <= scale <= 1.45 or 0.69 <= scale <= 0.93):
+                punch_ins += 1
+                cooldown = fps  # avoid double-counting same jump across adjacent samples
+    except Exception:
+        punch_ins = 0
+
+    punch_per_min = round(punch_ins * 60.0 / max(duration, 1.0), 1)
+    return {
+        "movimento_mediano": mov_med,
+        "punch_ins_por_min": punch_per_min,
+        "fechamento_parado_s": quiet_tail_s,
+    }
+
+
 def measure_video(path: str | Path, store: JobStore | None = None, *, skip_stt: bool = False) -> dict[str, Any]:
     """Measure one delivered video using local Whisper (never paid STT)."""
     lp = config.local_path(str(path))
@@ -112,6 +202,7 @@ def measure_video(path: str | Path, store: JobStore | None = None, *, skip_stt: 
     shots = np.diff([0.0] + cuts + [dur]) if dur > 0 else np.array([0.0])
     words = [w for w in st.get_words(rec["clip_id"]) if str(w.get("w", "")).strip()]
     lufs, peak = _loudness(lp)
+    motion_study = study_motion_and_scale(lp, dur)
     return {
         "video": info.name,
         "path": info.nle_path,
@@ -129,6 +220,7 @@ def measure_video(path: str | Path, store: JobStore | None = None, *, skip_stt: 
         "true_peak_db": peak,
         "legenda": estimate_burned_captions(lp, dur),
         "rosto_pct": _face_share(st, rec),
+        **motion_study,
     }
 
 
@@ -163,7 +255,10 @@ def aggregate(ms: list[dict[str, Any]]) -> dict[str, Any]:
         "aspect": "9:16" if vert * 2 > len(ms) else "16:9",
         **{
             k: _stats([m.get(k) for m in ms])
-            for k in ("duracao_s", "corte_a_cada_s", "fala_pct", "primeira_fala_s", "vinheta_final_s", "rosto_pct", "lufs", "true_peak_db")
+            for k in (
+                "duracao_s", "corte_a_cada_s", "fala_pct", "primeira_fala_s", "vinheta_final_s",
+                "rosto_pct", "lufs", "true_peak_db", "movimento_mediano", "punch_ins_por_min", "fechamento_parado_s",
+            )
         },
         "musica_de_fundo_pct": round(100 * sum(bool(m.get("musica_de_fundo")) for m in ms) / len(ms)),
         "legenda": (
@@ -203,6 +298,8 @@ def draft_recipe(client: str, agg: dict[str, Any], base: str, sources: str) -> t
     }
     if agg.get("legenda") and agg["legenda"]["com_legenda_pct"] >= 50:
         pad["legendas"] = f"queimada, blocos de ~{(agg['legenda']['bloco_s'] or {}).get('mediana', '?')}s"
+    if (agg.get("punch_ins_por_min") or {}).get("mediana", 0) >= 1.5:
+        pad["punch_ins"] = f"sim (~{round(agg['punch_ins_por_min']['mediana'])}/min)"
     pad["musica"] = "trilha sob a fala" if agg["musica_de_fundo_pct"] >= 50 else "sem trilha"
     ver: dict[str, Any] = {"plataforma": "reels" if agg["vertical"] else "youtube"}
     first = agg.get("primeira_fala_s")
@@ -237,6 +334,9 @@ def draft_recipe(client: str, agg: dict[str, Any], base: str, sources: str) -> t
         f"| primeira fala (gancho) | {rng('primeira_fala_s', ' s')} |\n"
         f"| vinheta / cartela final | {rng('vinheta_final_s', ' s')} |\n"
         f"| rosto na tela | {rng('rosto_pct', ' %')} do tempo |\n"
+        f"| energia visual (movimento) | {rng('movimento_mediano')} |\n"
+        f"| punch-ins / jump-zooms | {rng('punch_ins_por_min', ' /min')} |\n"
+        f"| fechamento parado (lockup) | {rng('fechamento_parado_s', ' s')} |\n"
         f"| trilha sob a fala | em {agg['musica_de_fundo_pct']} % dos vídeos |\n"
         f"| legenda queimada (estimativa) | {cap_txt} |\n"
         f"| loudness | {rng('lufs', ' LUFS')}; pico {rng('true_peak_db', ' dB')} |\n\n"
