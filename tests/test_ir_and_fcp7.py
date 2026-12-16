@@ -219,3 +219,58 @@ def test_fcp_center_math_subject_left_and_right():
     assert tf_left.center_x > 0
     assert tf_right.center_x < 0
     assert abs(tf_left.center_x + tf_right.center_x) < 1e-4
+
+
+def test_fcp7_transitionitem_minus_one_edges_never_create_false_gaps(tmp_path: Path):
+    """Regression for real Premiere Pro 2027 XML: clips adjacent to <transitionitem> use start=-1 / end=-1."""
+    from claudio.dsp.qc import qc_timeline
+
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="4">
+  <sequence id="seq-1">
+    <name>Transicoes</name>
+    <duration>120</duration>
+    <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+    <media>
+      <video>
+        <format><samplecharacteristics><width>1080</width><height>1920</height></samplecharacteristics></format>
+        <track>
+          <clipitem id="c1">
+            <name>Shot A</name><enabled>TRUE</enabled>
+            <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+            <start>0</start><end>-1</end><in>0</in><out>60</out>
+            <file id="f1"><name>a.mp4</name><pathurl>file://localhost/tmp/a.mp4</pathurl>
+              <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+              <media><video><samplecharacteristics><width>1080</width><height>1920</height></samplecharacteristics></video></media>
+            </file>
+          </clipitem>
+          <transitionitem>
+            <start>48</start><end>72</end><alignment>center</alignment>
+          </transitionitem>
+          <clipitem id="c2">
+            <name>Shot B</name><enabled>TRUE</enabled>
+            <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+            <start>-1</start><end>-1</end><in>10</in><out>82</out>
+            <file id="f2"><name>b.mp4</name><pathurl>file://localhost/tmp/b.mp4</pathurl>
+              <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+              <media><video><samplecharacteristics><width>1080</width><height>1920</height></samplecharacteristics></video></media>
+            </file>
+          </clipitem>
+          <transitionitem>
+            <start>96</start><end>120</end><alignment>end</alignment>
+          </transitionitem>
+        </track>
+      </video>
+    </media>
+  </sequence>
+</xmeml>
+"""
+    p = tmp_path / "trans.xml"
+    p.write_text(xml_text, encoding="utf-8")
+    ir = read_fcp7(p)
+    v = ir.video_clips()
+    assert len(v) == 2
+    assert (v[0].tl_in_f, v[0].tl_out_f) == (0, 60)
+    assert (v[1].tl_in_f, v[1].tl_out_f) == (60, 120)
+    qc = qc_timeline(ir)
+    assert not any("buraco" in i["issue"] for i in qc["issues"])

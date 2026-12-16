@@ -618,6 +618,55 @@ def _trim_xml_clip(c: ET.Element, a: float, b: float, wa: float, wb: float, uid:
     return cc
 
 
+def _resolve_track_items(tr: ET.Element) -> list[tuple[ET.Element, int, int]]:
+    """Resolve (clipitem, start_frame, end_frame) honoring FCP7 XML <transitionitem> markers (-1 edges)."""
+    children = [el for el in tr if el.tag in ("clipitem", "transitionitem")]
+    resolved: list[tuple[ET.Element, int, int]] = []
+    for idx, el in enumerate(children):
+        if el.tag != "clipitem":
+            continue
+        st = int(el.findtext("start") or -1)
+        en = int(el.findtext("end") or -1)
+
+        # Left edge anchored to a preceding <transitionitem>
+        if st < 0 and idx > 0 and children[idx - 1].tag == "transitionitem":
+            tr_el = children[idx - 1]
+            t_s = int(tr_el.findtext("start") or -1)
+            t_e = int(tr_el.findtext("end") or -1)
+            align = (tr_el.findtext("alignment") or "center").lower()
+            has_left_clip = idx >= 2 and children[idx - 2].tag == "clipitem"
+            if t_s >= 0 and t_e >= t_s:
+                if not has_left_clip:
+                    st = t_s
+                elif align == "start":
+                    st = t_s
+                elif align == "end":
+                    st = t_e
+                else:
+                    st = (t_s + t_e) // 2
+
+        # Right edge anchored to a following <transitionitem>
+        if en < 0 and idx + 1 < len(children) and children[idx + 1].tag == "transitionitem":
+            tr_el = children[idx + 1]
+            t_s = int(tr_el.findtext("start") or -1)
+            t_e = int(tr_el.findtext("end") or -1)
+            align = (tr_el.findtext("alignment") or "center").lower()
+            has_right_clip = idx + 2 < len(children) and children[idx + 2].tag == "clipitem"
+            if t_s >= 0 and t_e >= t_s:
+                if not has_right_clip:
+                    en = t_e
+                elif align == "start":
+                    en = t_s
+                elif align == "end":
+                    en = t_e
+                else:
+                    en = (t_s + t_e) // 2
+
+        if st >= 0 and en > st:
+            resolved.append((el, st, en))
+    return resolved
+
+
 def _expand_nests(
     seq: ET.Element,
     lo: float,
@@ -633,10 +682,7 @@ def _expand_nests(
         layers = []
         for tr in seq.findall(f"media/{kind}/track"):
             mine: list[tuple[ET.Element, list[tuple[ET.Element, float, float]]]] = [(_blank_track(tr), [])]
-            for c in tr.findall("clipitem"):
-                st, en = int(c.findtext("start") or -1), int(c.findtext("end") or -1)
-                if st < 0 or en <= st:
-                    continue
+            for c, st, en in _resolve_track_items(tr):
                 a, b = st / F, en / F
                 wa, wb = max(a, lo), min(b, hi)
                 if wb - wa <= 1e-6:
