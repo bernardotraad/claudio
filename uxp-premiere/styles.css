@@ -268,16 +268,18 @@ html, body {
 }
 
 /* ── Chat Tab ── */
+/* IMPORTANT: Adobe UXP shrinks children inside flex-column scroll containers when content overflows!
+ * Using display: block on scroll containers + margin-bottom prevents messages from ever squashing/overlapping. */
 .chat-log {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: block;
 }
 .empty-state {
-  margin: auto 0;
+  margin: 16px 0;
   padding: 18px 12px;
   border: 1px dashed var(--border);
   border-radius: var(--radius);
@@ -294,16 +296,18 @@ html, body {
   line-height: 1.5;
 }
 .msg {
+  display: block;
+  margin-bottom: 8px;
   padding: 8px 10px;
   border-radius: var(--radius);
   word-break: break-word;
   line-height: 1.48;
+  overflow: hidden;
 }
 .msg.user {
   background: #1d3247;
   border: 1px solid #284b6e;
-  align-self: flex-end;
-  max-width: 92%;
+  margin-left: 10%;
   white-space: pre-wrap;
 }
 .msg.assistant {
@@ -311,10 +315,42 @@ html, body {
   border: 1px solid var(--border);
   color: var(--text);
 }
-.msg.assistant p { margin: 0 0 6px 0; }
-.msg.assistant p:last-child { margin-bottom: 0; }
-.msg.assistant ul { margin: 4px 0 6px 16px; padding: 0; }
-.msg.assistant li { margin-bottom: 3px; }
+.msg.assistant .md-p {
+  margin: 0 0 7px 0;
+}
+.msg.assistant .md-p:last-child,
+.msg.assistant .md-li:last-child,
+.msg.assistant .md-ol:last-child {
+  margin-bottom: 0;
+}
+.msg.assistant .md-h {
+  margin: 10px 0 5px 0;
+  font-weight: 700;
+  color: #f0f0f0;
+}
+.msg.assistant .md-h:first-child {
+  margin-top: 0;
+}
+.msg.assistant .md-li,
+.msg.assistant .md-ol {
+  margin: 0 0 5px 0;
+  padding-left: 14px;
+}
+.msg.assistant .md-bullet {
+  color: var(--muted);
+  margin-left: -12px;
+  margin-right: 5px;
+}
+.msg.assistant .md-num {
+  color: var(--accent);
+  font-weight: 600;
+  margin-left: -14px;
+  margin-right: 4px;
+}
+.msg.assistant em {
+  font-style: italic;
+  color: #d6e4f2;
+}
 .msg.assistant code {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 11px;
@@ -328,6 +364,7 @@ html, body {
   font-size: 11px;
   color: var(--muted);
   padding: 3px 6px;
+  margin-bottom: 4px;
   background: #1f1f1f;
   border-left: 2px solid var(--accent);
   border-radius: 2px;
@@ -344,16 +381,21 @@ html, body {
   font-variant-numeric: tabular-nums;
   font-size: 10px;
   color: #6d6d6d;
+  flex: none;
 }
 .msg.meta {
   font-size: 10px;
   color: var(--muted);
   text-align: right;
   font-variant-numeric: tabular-nums;
-  padding: 0 12px 2px 2px;
+  padding: 0 4px 2px 4px;
+  margin-top: -4px;
+  margin-bottom: 10px;
 }
 .chat-img {
+  display: block;
   max-width: 100%;
+  margin-bottom: 8px;
   border-radius: var(--radius);
   border: 1px solid var(--border-strong);
 }
@@ -364,6 +406,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin-bottom: 8px;
   padding: 8px 10px;
   background: #1b2820;
   border: 1px solid #2e593d;
@@ -409,16 +452,17 @@ html, body {
 /* ── Fluxo Tab (2-column flat NLE action grid) ── */
 .flow-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  display: block;
 }
 .flow-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin-bottom: 12px;
 }
 .flow-head {
   display: flex;
@@ -516,13 +560,14 @@ html, body {
 .search-form .field { flex: 1; }
 .search-results {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+  overflow-x: hidden;
+  display: block;
 }
 .hit-row {
   padding: 7px 9px;
+  margin-bottom: 5px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);

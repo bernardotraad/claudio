@@ -43,6 +43,18 @@ function makeMockPremiere() {
     createAddKeyframeAction: (kf) => ({ kind: "add_kf", param: name, kf }),
   });
 
+  const makeComponent = (displayName, matchName, params) => ({
+    getDisplayName: async () => displayName,
+    getMatchName: async () => matchName,
+    getParamCount: () => params.length,
+    getParam: (i) => params[i],
+  });
+
+  const makeChain = (comps) => ({
+    getComponentCount: () => comps.length,
+    getComponentAtIndex: (i) => comps[i],
+  });
+
   const makeClip = (kind, startS = 10.0) => ({
     kind,
     getStartTime: async () => ({ seconds: startS }),
@@ -52,25 +64,19 @@ function makeMockPremiere() {
     createSetInPointAction: (t) => ({ kind: "set_in", t }),
     createSetOutPointAction: (t) => ({ kind: "set_out", t }),
     createSetDisabledAction: (disabled) => ({ kind: "set_disabled", disabled }),
-    getComponents: async () =>
+    getComponentChain: async () =>
       kind === "video"
-        ? [
-            {
-              displayName: "Motion",
-              getParams: async () => [
-                makeParam("Scale"),
-                makeParam("Rotation"),
-                makeParam("Position", { value: { x: 0.5, y: 0.5 } }),
-              ],
-            },
-            { displayName: "Opacity", getParams: async () => [makeParam("Opacity")] },
-          ]
-        : [
-            {
-              displayName: "Volume",
-              getParams: async () => [makeParam("Level", null, true)],
-            },
-          ],
+        ? makeChain([
+            makeComponent("Motion", "AE.ADBE Motion", [
+              makeParam("Scale"),
+              makeParam("Rotation"),
+              makeParam("Position", { value: { x: 0.5, y: 0.5 } }),
+            ]),
+            makeComponent("Opacity", "AE.ADBE Opacity", [makeParam("Opacity")]),
+          ])
+        : makeChain([
+            makeComponent("Volume", "AE.ADBE Volume", [makeParam("Bypass"), makeParam("Level", null, true)]),
+          ]),
   });
 
   const mockVideoClip = makeClip("video", 10.0);

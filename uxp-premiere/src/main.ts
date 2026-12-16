@@ -176,30 +176,26 @@ function renderSimpleMarkdown(md: string): string {
   const safe = escapeHtml(md);
   const lines = safe.split(/\r?\n/);
   const out: string[] = [];
-  let inList = false;
   const fmt = (ln: string) =>
     ln
       .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   for (const raw of lines) {
     const t = raw.trim();
-    if (!t) {
-      if (inList) { out.push("</ul>"); inList = false; }
-      continue;
-    }
-    if (/^[-*•]\s+/.test(t)) {
-      if (!inList) { out.push("<ul>"); inList = true; }
-      out.push(`<li>${fmt(t.replace(/^[-*•]\s+/, ""))}</li>`);
-    } else if (/^#{1,3}\s+/.test(t)) {
-      if (inList) { out.push("</ul>"); inList = false; }
-      out.push(`<p><strong>${fmt(t.replace(/^#{1,3}\s+/, ""))}</strong></p>`);
+    if (!t) continue;
+    const olMatch = t.match(/^(\d+)\.\s+(.*)$/);
+    if (/^#{1,3}\s+/.test(t)) {
+      out.push(`<div class="md-h">${fmt(t.replace(/^#{1,3}\s+/, ""))}</div>`);
+    } else if (/^[-*•]\s+/.test(t)) {
+      out.push(`<div class="md-li"><span class="md-bullet">•</span>${fmt(t.replace(/^[-*•]\s+/, ""))}</div>`);
+    } else if (olMatch) {
+      out.push(`<div class="md-ol"><span class="md-num">${olMatch[1]}.</span>${fmt(olMatch[2])}</div>`);
     } else {
-      if (inList) { out.push("</ul>"); inList = false; }
-      out.push(`<p>${fmt(t)}</p>`);
+      out.push(`<div class="md-p">${fmt(t)}</div>`);
     }
   }
-  if (inList) out.push("</ul>");
-  return out.join("") || `<p>${safe}</p>`;
+  return out.join("") || `<div class="md-p">${safe}</div>`;
 }
 
 function switchTab(tabId: string) {

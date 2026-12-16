@@ -202,26 +202,87 @@ export class PremiereBridge {
   }
 
   private async getComponents(trackItem: any): Promise<any[]> {
-    if (trackItem.getComponents) return (await trackItem.getComponents()) || [];
+    // Real Premiere Pro 25.6+ / 2027 UXP exposes getComponentChain() -> getComponentCount() / getComponentAtIndex(i)
     if (trackItem.getComponentChain) {
       const chain = await trackItem.getComponentChain();
-      const count = chain.getComponentCount ? await chain.getComponentCount() : 0;
+      if (chain && typeof chain.getComponentCount === "function" && typeof chain.getComponentAtIndex === "function") {
+        const count = Number(await chain.getComponentCount()) || 0;
+        const out = [];
+        for (let i = 0; i < count; i++) {
+          const comp = await chain.getComponentAtIndex(i);
+          if (comp) out.push(comp);
+        }
+        return out;
+      }
+    }
+    if (trackItem.getComponents) return (await trackItem.getComponents()) || [];
+    return [];
+  }
+
+  private async getComponentParams(comp: any): Promise<any[]> {
+    // Real Premiere Pro 25.6+ / 2027 UXP exposes comp.getParamCount() + comp.getParam(i)
+    if (typeof comp.getParamCount === "function" && typeof comp.getParam === "function") {
+      const count = Number(await comp.getParamCount()) || 0;
       const out = [];
-      for (let i = 0; i < count; i++) out.push(await chain.getComponentAtIndex(i));
+      for (let i = 0; i < count; i++) {
+        const p = await comp.getParam(i);
+        if (p) out.push(p);
+      }
       return out;
     }
-    return [];
+    if (typeof comp.getParams === "function") return (await comp.getParams()) || [];
+    return comp.params || [];
+  }
+
+  private async componentNamesOf(comp: any): Promise<string[]> {
+    const names: string[] = [];
+    if (typeof comp.getDisplayName === "function") {
+      try { const v = await comp.getDisplayName(); if (v) names.push(String(v)); } catch { /* ignore */ }
+    }
+    if (typeof comp.getMatchName === "function") {
+      try { const v = await comp.getMatchName(); if (v) names.push(String(v)); } catch { /* ignore */ }
+    }
+    if (typeof comp.displayName === "string" && comp.displayName) names.push(comp.displayName);
+    if (typeof comp.matchName === "string" && comp.matchName) names.push(comp.matchName);
+    if (typeof comp.name === "string" && comp.name) names.push(comp.name);
+    return names;
+  }
+
+  private async paramNamesOf(param: any): Promise<string[]> {
+    const names: string[] = [];
+    if (typeof param.getDisplayName === "function") {
+      try { const v = await param.getDisplayName(); if (v) names.push(String(v)); } catch { /* ignore */ }
+    }
+    if (typeof param.getMatchName === "function") {
+      try { const v = await param.getMatchName(); if (v) names.push(String(v)); } catch { /* ignore */ }
+    }
+    if (typeof param.displayName === "string" && param.displayName) names.push(param.displayName);
+    if (typeof param.name === "string" && param.name) names.push(param.name);
+    return names;
+  }
+
+  private async describeComponentChain(trackItem: any): Promise<string> {
+    const comps = await this.getComponents(trackItem);
+    const parts: string[] = [];
+    for (const c of comps) {
+      const cn = (await this.componentNamesOf(c))[0] || "?";
+      const ps = await this.getComponentParams(c);
+      const pns = [];
+      for (const p of ps) pns.push((await this.paramNamesOf(p))[0] || "?");
+      parts.push(`${cn}[${pns.join(", ")}]`);
+    }
+    return parts.join("; ") || "(cadeia vazia)";
   }
 
   private async findComponentParam(trackItem: any, componentNames: RegExp, paramNames: RegExp): Promise<any | null> {
     const comps = await this.getComponents(trackItem);
     for (const comp of comps) {
-      const cname = String((await comp.displayName) ?? comp.name ?? "");
-      if (!componentNames.test(cname)) continue;
-      const params = comp.getParams ? await comp.getParams() : comp.params || [];
+      const cnames = await this.componentNamesOf(comp);
+      if (!cnames.some((n) => componentNames.test(n))) continue;
+      const params = await this.getComponentParams(comp);
       for (const p of params) {
-        const pname = String((await p.displayName) ?? p.name ?? "");
-        if (paramNames.test(pname)) return p;
+        const pnames = await this.paramNamesOf(p);
+        if (pnames.some((n) => paramNames.test(n))) return p;
       }
     }
     return null;
@@ -539,15 +600,15 @@ export class PremiereBridge {
         const clip = await this.getTrackItemAt(seq, "video", Number(op.video_track ?? 0), Number(op.clip_index ?? 0));
         const params: Array<{ param: any; value: any }> = [];
         if (op.scale_pct != null) {
-          const p = await this.findComponentParam(clip, /^(Motion|Movimento)$/i, /^(Scale|Escala)$/i);
+          const p = await this.findComponentParam(clip, /(Motion|Movimento)/i, /^(Scale|Escala)$/i);
           if (p) params.push({ param: p, value: Number(op.scale_pct) });
         }
         if (op.rotation_deg != null) {
-          const p = await this.findComponentParam(clip, /^(Motion|Movimento)$/i, /^(Rotation|Rota[çc][ãa]o)$/i);
+          const p = await this.findComponentParam(clip, /(Motion|Movimento)/i, /^(Rotation|Rota[çc][ãa]o)$/i);
           if (p) params.push({ param: p, value: Number(op.rotation_deg) });
         }
         if (op.position_x != null || op.position_y != null) {
-          const p = await this.findComponentParam(clip, /^(Motion|Movimento)$/i, /^(Position|Posi[çc][ãa]o)$/i);
+          const p = await this.findComponentParam(clip, /(Motion|Movimento)/i, /^(Position|Posi[çc][ãa]o)$/i);
           if (p) {
             let curX = 0.5;
             let curY = 0.5;
@@ -566,7 +627,7 @@ export class PremiereBridge {
           }
         }
         if (op.opacity_pct != null) {
-          const p = await this.findComponentParam(clip, /^(Opacity|Opacidade)$/i, /^(Opacity|Opacidade)$/i);
+          const p = await this.findComponentParam(clip, /(Opacity|Opacidade)/i, /^(Opacity|Opacidade)$/i);
           if (p) params.push({ param: p, value: Number(op.opacity_pct) });
         }
         prepared.push({ op, params });
@@ -581,8 +642,11 @@ export class PremiereBridge {
         const level = dbToPremiereLevel(Number(op.gain_db ?? 0));
         const targets: Array<{ levelParam: any; level: number; wasTimeVarying: boolean }> = [];
         for (const clip of clips) {
-          const levelParam = await this.findComponentParam(clip, /^(Volume)$/i, /^(Level|N[ií]vel)$/i);
-          if (!levelParam) throw new Error("Parâmetro Volume › Level não encontrado no clipe.");
+          const levelParam = await this.findComponentParam(clip, /(Volume|AUVolume)/i, /^(Level|N[ií]vel|Volume)$/i);
+          if (!levelParam) {
+            const chainDesc = await this.describeComponentChain(clip);
+            throw new Error(`Parâmetro Volume › Level não encontrado no clipe (componentes: ${chainDesc}).`);
+          }
           const wasTimeVarying = levelParam.isTimeVarying ? Boolean(await levelParam.isTimeVarying()) : false;
           targets.push({ levelParam, level, wasTimeVarying });
         }
@@ -590,8 +654,11 @@ export class PremiereBridge {
       } else if (op.op === "set_volume_keyframes") {
         if (!seq) throw new Error("Nenhuma sequência ativa para set_volume_keyframes.");
         const clip = await this.getTrackItemAt(seq, "audio", Number(op.audio_track ?? 0), Number(op.clip_index ?? 0));
-        const levelParam = await this.findComponentParam(clip, /^(Volume)$/i, /^(Level|N[ií]vel)$/i);
-        if (!levelParam) throw new Error("Parâmetro Volume › Level não encontrado no clipe.");
+        const levelParam = await this.findComponentParam(clip, /(Volume|AUVolume)/i, /^(Level|N[ií]vel|Volume)$/i);
+        if (!levelParam) {
+          const chainDesc = await this.describeComponentChain(clip);
+          throw new Error(`Parâmetro Volume › Level não encontrado no clipe (componentes: ${chainDesc}).`);
+        }
         const kfs = [];
         for (const kf of op.keyframes || []) {
           const tick = await ppro.TickTime.createWithSeconds(Number(kf.time_s));
