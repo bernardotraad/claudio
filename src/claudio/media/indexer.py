@@ -19,7 +19,7 @@ from claudio.media.store import JobStore
 
 SR = 16000
 HOP = 0.02
-QFPS = 4
+QFPS = 6
 THUMB_STEP = 2.0
 THUMB_W = 256
 
@@ -92,7 +92,7 @@ def _phase_shift(a: np.ndarray, b: np.ndarray) -> tuple[int, int, float]:
 def _analyze_picture(source_path: str, blob_dir: Path, info: MediaInfo) -> dict[str, Any] | None:
     if not info.has_video or info.is_still or info.width <= 0:
         return None
-    qw = 320
+    qw = 480
     qh = max(2, int(round(qw * info.height / info.width / 2)) * 2)
     tw = THUMB_W
     th = max(2, int(round(tw * info.height / info.width / 2)) * 2)
@@ -113,8 +113,12 @@ def _analyze_picture(source_path: str, blob_dir: Path, info: MediaInfo) -> dict[
     rows, cuts = [], []
     prev = None
     prev_full = None
+    cy0, cy1 = qh // 5, max(qh // 5 + 4, qh - qh // 5)
+    cx0, cx1 = qw // 5, max(qw // 5 + 4, qw - qw // 5)
     for i, f in enumerate(q):
         lap = -4 * f[1:-1, 1:-1] + f[:-2, 1:-1] + f[2:, 1:-1] + f[1:-1, :-2] + f[1:-1, 2:]
+        cf = f[cy0:cy1, cx0:cx1]
+        clap = -4 * cf[1:-1, 1:-1] + cf[:-2, 1:-1] + cf[2:, 1:-1] + cf[1:-1, :-2] + cf[1:-1, 2:]
         small = f[::2, ::2]
         dx, dy, conf = _phase_shift(prev, small) if prev is not None else (0, 0, 1.0)
         if prev_full is not None:
@@ -123,12 +127,17 @@ def _analyze_picture(source_path: str, blob_dir: Path, info: MediaInfo) -> dict[
                 cuts.append(round(i / QFPS, 3))
         prev = small
         prev_full = f
-        rows.append((i / QFPS, float(lap.var()), float(f.mean()), float((f > 250).mean()), float((f < 6).mean()), dx * 2, dy * 2, conf))
-    m = np.array(rows, np.float32) if rows else np.zeros((0, 8), np.float32)
+        rows.append((
+            i / QFPS, float(lap.var()), float(f.mean()),
+            float((f > 250).mean()), float((f < 6).mean()),
+            dx * 2, dy * 2, conf, float(clap.var()),
+        ))
+    m = np.array(rows, np.float32) if rows else np.zeros((0, 9), np.float32)
     np.save(blob_dir / "q.npy", m)
     return {
         "cuts_sec": cuts,
         "samples": len(m),
+        "qfps": QFPS,
         "thumb_size": [tw, th],
         "luma_mean": round(float(m[:, 2].mean()), 1) if len(m) else 0.0,
     }

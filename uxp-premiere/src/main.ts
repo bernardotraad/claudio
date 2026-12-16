@@ -198,12 +198,17 @@ async function runLocalAction(action: string) {
   });
   const data = await r.json();
   if (!r.ok) return appendMessage("meta", `Erro em ${action}: ${data.detail || JSON.stringify(data)}`);
+  if (action === "describe") {
+    const warn = data.gpu_warning ? ` · ⚠ ${data.gpu_warning}` : "";
+    const wake = data.wake_note ? ` (${data.wake_note})` : "";
+    return appendMessage("assistant", `Decupagem ${data.engine || "VLM"}${wake}: ${data.clips_curated ?? 0} clipes · ${data.total_heroes ?? 0} hero shots · ${data.total_rejected ?? 0} descartados${warn}`);
+  }
   appendMessage("assistant", `${action} concluído: ${JSON.stringify(data.summary || data.sequence || data.indexed || "ok")}`);
 }
 
 const PROMPTS: Record<string, () => string> = {
   multicam: () => "Sincronize as câmeras deste trabalho com premiere_sync_multicam. Proponha o mapeamento de pastas e cores antes de rodar.",
-  recipe: () => "Liste as receitas disponíveis com recipe(action='list') e me pergunte qual usar para montar este trabalho.",
+  recipe: () => "Liste as receitas disponíveis com recipe(action='list') e siga o fluxo em 3 etapas (1. Selects limpos + Hero Shots → 2. Escaleta/Paper Edit para eu aprovar → 3. Rough Cut com J/L-cuts e alternativas).",
   trilha: () => "Analise a sequência ativa e proponha opções de trilha sonora e ducking de volume.",
   captions_overlay: () => "Gere o preview dos estilos de legenda e o overlay com alpha da legenda revisada na sequência ativa.",
 };

@@ -25,6 +25,7 @@ from claudio.timeline.ir import (
     ASPECTS,
     DEFAULT_RESOLUTIONS,
     AudioSettings,
+    Marker,
     Reframe,
     TimelineClip,
     TimelineIR,
@@ -100,56 +101,192 @@ def takes_report(words: list[dict[str, Any]], pause_gap: float = 0.7, prefer: st
     return {"groups": out_groups, "total_utterances": len(utts)}
 
 
-# ───────────────────────────── B-roll Windows ─────────────────────────────
+# ───────────────────────────── B-roll Sub-Window Curation ─────────────────────────────
 
-def broll_windows(q_matrix: np.ndarray, cuts_sec: list[float], min_len: float = 1.5) -> dict[str, Any]:
-    """Score usable steady/sharp/well-exposed b-roll windows from picture quality array q.npy."""
-    if len(q_matrix) < 2:
+_VLM_REJECT_TAGS = {"desfocado", "tremido", "preparacao_camera", "descartar"}
+_SHOT_SCALES = ("aberto", "medio", "close", "detalhe")
+
+
+def _classify_motion(dx: np.ndarray, dy: np.ndarray, jerk: np.ndarray) -> str:
+    mot = float(np.median(np.hypot(dx, dy)))
+    if mot < 1.4 and float(np.percentile(jerk, 85)) < 3.0:
+        return "static"
+    mx, my = float(np.median(dx)), float(np.median(dy))
+    ax, ay = abs(mx), abs(my)
+    if ax > 1.5 * max(ay, 0.5) and ax >= 1.4:
+        return "pan_r" if mx > 0 else "pan_l"
+    if ay > 1.5 * max(ax, 0.5) and ay >= 1.4:
+        return "tilt_d" if my > 0 else "tilt_u"
+    return "handheld" if float(np.percentile(jerk, 85)) > 4.5 else "move"
+
+
+def _match_vlm_log(a: float, b: float, vlm_logs: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    if not vlm_logs:
+        return None
+    best, best_ov = None, 0.0
+    for lg in vlm_logs:
+        ov = min(b, float(lg["e"])) - max(a, float(lg["s"]))
+        if ov > best_ov:
+            best_ov, best = ov, lg
+    return best if best_ov > 0.25 else None
+
+
+def broll_windows(
+    q_matrix: np.ndarray,
+    cuts_sec: list[float],
+    min_len: float = 1.5,
+    *,
+    vlm_logs: list[dict[str, Any]] | None = None,
+    edge_trim_s: float = 0.35,
+    abs_sharp_min: float = 12.0,
+    max_jerk: float = 6.5,
+) -> dict[str, Any]:
+    """Curate CLEAN inner b-roll sub-windows by trimming shaky/unfocused heads & tails.
+
+    Fixes v1's whole-clip median blind spot:
+      1. Evaluates every sample against BOTH absolute sharpness (catches 100%-blurry clips) and
+         subject-weighted relative sharpness (prefers center focus over sharp background).
+      2. Measures motion jerk (acceleration spikes) so smooth pans pass while camera lifts,
+         footsteps, and whip-pan exits are trimmed off cleanly.
+      3. Fuses local VLM curation logs (gemma4:12b) when present: auto-rejects stretches marked
+         `desfocado`/`tremido`/`preparacao_camera` or `rating <= 2`, and promotes `rating >= 4` hero shots.
+    """
+    if len(q_matrix) < 3:
         return {"windows": [], "rejected": []}
     ts = q_matrix[:, 0]
-    sharp = q_matrix[:, 1]
+    sharp_global = q_matrix[:, 1]
+    sharp_center = q_matrix[:, 8] if q_matrix.shape[1] >= 9 else sharp_global
+    sharp = 0.65 * sharp_center + 0.35 * sharp_global
     luma = q_matrix[:, 2]
     blown = q_matrix[:, 3]
     crushed = q_matrix[:, 4]
     dx = q_matrix[:, 5]
     dy = q_matrix[:, 6]
+
     p90 = float(np.percentile(sharp, 90)) + 1e-6
     rel_sharp = sharp / p90
-    motion = np.hypot(dx, dy)
+    # Frame-to-frame motion acceleration (jerk): smooth pan has low jerk; shake/lift has high jerk
+    ddx = np.diff(dx, prepend=dx[0])
+    ddy = np.diff(dy, prepend=dy[0])
+    jerk = np.hypot(ddx, ddy)
+    dt = float(np.median(np.diff(ts))) if len(ts) > 1 else 0.25
+
+    # Per-sample cleanliness mask
+    sample_sharp_ok = (sharp >= abs_sharp_min) & (rel_sharp >= 0.42)
+    sample_steady_ok = jerk <= max_jerk
+    sample_exp_ok = (blown <= 0.30) & ~((crushed > 0.40) & (luma < 32.0))
+    sample_ok = sample_sharp_ok & sample_steady_ok & sample_exp_ok
 
     bounds = [float(ts[0])] + sorted(c for c in cuts_sec if ts[0] < c < ts[-1]) + [float(ts[-1])]
-    windows, rejected = [], []
-    for a, b in zip(bounds, bounds[1:]):
-        if b - a < min_len:
+    windows: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for scene_a, scene_b in zip(bounds, bounds[1:]):
+        if scene_b - scene_a < min_len:
             continue
-        m = (ts >= a) & (ts <= b)
-        if m.sum() < 2:
+        idxs = np.where((ts >= scene_a) & (ts <= scene_b))[0]
+        if len(idxs) < 3:
             continue
-        sh = float(np.median(rel_sharp[m]))
-        mot_med = float(np.median(motion[m]))
-        shake = float(np.std(motion[m]))
-        bl = float(np.mean(blown[m]))
-        cr = float(np.mean(crushed[m]))
-        cam = "static" if mot_med < 1.5 else ("pan" if np.mean(np.abs(dx[m])) > 1.5 * np.mean(np.abs(dy[m])) else "move")
-        reasons = []
-        if sh < 0.35:
-            reasons.append("soft")
-        if shake > 6.5:
-            reasons.append("shaky")
-        if bl > 0.25:
-            reasons.append("blown")
-        if cr > 0.35 and float(np.mean(luma[m])) < 35:
-            reasons.append("dark")
-        entry = {
-            "s": round(a, 2), "e": round(b, 2), "len": round(b - a, 2),
-            "camera": cam, "sharpness": round(sh, 2), "shake": round(shake, 2),
-            "score": round(max(0.0, sh * 0.6 + (1.0 - min(shake / 8.0, 1.0)) * 0.4 - bl * 0.5), 3),
-        }
-        if reasons:
-            rejected.append({**entry, "reasons": reasons})
-        else:
-            windows.append(entry)
-    windows.sort(key=lambda w: -w["score"])
+
+        # Extract contiguous clean inner runs inside this shot (trimming bad head/tail automatically)
+        ok_local = sample_ok[idxs]
+        # Bridge single-frame hiccups (<= 1 sample) inside an otherwise clean run
+        bridged = ok_local.copy()
+        for k in range(1, len(bridged) - 1):
+            if not bridged[k] and bridged[k - 1] and bridged[k + 1]:
+                bridged[k] = True
+
+        runs: list[tuple[int, int]] = []
+        i = 0
+        while i < len(bridged):
+            if bridged[i]:
+                j = i
+                while j < len(bridged) and bridged[j]:
+                    j += 1
+                runs.append((i, j - 1))
+                i = j
+            else:
+                i += 1
+
+        had_clean_run = False
+        for r0, r1 in runs:
+            raw_a, raw_b = float(ts[idxs[r0]]), float(ts[idxs[r1]])
+            # Trim safety margin at non-cut transitions where motion/AF settles
+            trim_l = edge_trim_s if r0 > 0 else min(0.15, edge_trim_s)
+            trim_r = edge_trim_s if r1 < len(idxs) - 1 else min(0.15, edge_trim_s)
+            a, b = raw_a + trim_l, raw_b - trim_r
+            if b - a < min_len:
+                continue
+            had_clean_run = True
+            sub = (ts >= a) & (ts <= b)
+            if sub.sum() < 2:
+                continue
+            sh_rel = float(np.median(rel_sharp[sub]))
+            sh_abs = float(np.median(sharp[sub]))
+            jk_p85 = float(np.percentile(jerk[sub], 85))
+            bl = float(np.mean(blown[sub]))
+            cam = _classify_motion(dx[sub], dy[sub], jerk[sub])
+
+            vlm = _match_vlm_log(a, b, vlm_logs)
+            vlm_tags = set(vlm.get("tags") or []) if vlm else set()
+            vlm_rating = vlm.get("rating") if vlm else None
+            shot_scale = next((sc for sc in _SHOT_SCALES if sc in vlm_tags), None)
+
+            reasons: list[str] = []
+            if vlm_tags & _VLM_REJECT_TAGS:
+                reasons.append("vlm:" + ",".join(sorted(vlm_tags & _VLM_REJECT_TAGS)))
+            if vlm_rating is not None and int(vlm_rating) <= 2:
+                reasons.append(f"vlm_nota_{vlm_rating}")
+
+            dsp_score = max(0.0, sh_rel * 0.55 + (1.0 - min(jk_p85 / max_jerk, 1.0)) * 0.45 - bl * 0.4)
+            vlm_bonus = ((int(vlm_rating) - 3) * 0.15) if vlm_rating is not None else 0.0
+            entry: dict[str, Any] = {
+                "s": round(a, 2),
+                "e": round(b, 2),
+                "len": round(b - a, 2),
+                "camera": cam,
+                "sharpness": round(sh_rel, 2),
+                "sharp_abs": round(sh_abs, 1),
+                "jerk": round(jk_p85, 2),
+                "score": round(max(0.0, dsp_score + vlm_bonus), 3),
+                "trimmed_edges": bool(r0 > 0 or r1 < len(idxs) - 1),
+            }
+            if shot_scale:
+                entry["shot_scale"] = shot_scale
+            if vlm_rating is not None:
+                entry["vlm_rating"] = int(vlm_rating)
+                entry["hero"] = int(vlm_rating) >= 4
+            if vlm and vlm.get("text"):
+                entry["description"] = vlm["text"]
+
+            if reasons:
+                rejected.append({**entry, "reasons": reasons})
+            else:
+                windows.append(entry)
+
+        if not had_clean_run:
+            # Explain why the whole scene was rejected
+            reasons = []
+            if float(np.median(sharp[idxs])) < abs_sharp_min or float(np.median(rel_sharp[idxs])) < 0.42:
+                reasons.append("soft")
+            if float(np.percentile(jerk[idxs], 85)) > max_jerk:
+                reasons.append("shaky")
+            if float(np.mean(blown[idxs])) > 0.30:
+                reasons.append("blown")
+            if float(np.mean(crushed[idxs])) > 0.40 and float(np.mean(luma[idxs])) < 32.0:
+                reasons.append("dark")
+            rejected.append({
+                "s": round(scene_a, 2),
+                "e": round(scene_b, 2),
+                "len": round(scene_b - scene_a, 2),
+                "camera": _classify_motion(dx[idxs], dy[idxs], jerk[idxs]),
+                "sharpness": round(float(np.median(rel_sharp[idxs])), 2),
+                "sharp_abs": round(float(np.median(sharp[idxs])), 1),
+                "jerk": round(float(np.percentile(jerk[idxs], 85)), 2),
+                "reasons": reasons or [f"sem sub-trecho limpo >= {min_len}s (dt={dt:.2f}s)"],
+            })
+
+    windows.sort(key=lambda w: (-int(bool(w.get("hero"))), -w["score"]))
     return {"windows": windows, "rejected": rejected}
 
 
@@ -254,10 +391,12 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
 
     clips: list[TimelineClip] = []
     transitions: list[Transition] = []
+    markers: list[Marker] = []
     warns: list[str] = []
     t = 0
     amb_db = float(edit.get("ambient_db", -16.0))
     prev_audio_end: dict[int, int] = {}
+    alt_items: list[tuple[int, int, dict[str, Any]]] = []
 
     for i, sh in enumerate(shots_spec, 1):
         info = get_info(sh["path"])
@@ -299,7 +438,18 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
             subject_y=float(sh.get("subject_y", sh.get("reframe_y", 0.5))),
             zoom=float(sh.get("zoom", 1.0)),
         )
-        grp = f"shot-{i}" if (audio_role != "mute" and info.audio_channels > 0) else None
+        # J-cut (audio starts earlier) and L-cut (audio extends past picture cut)
+        lead_s = max(0.0, float(sh.get("audio_lead_s", sh.get("j_cut_s", 0.0)) or 0.0))
+        tail_s = max(0.0, float(sh.get("audio_tail_s", sh.get("l_cut_s", 0.0)) or 0.0))
+        lead_s = min(lead_s, src_in, t / F)
+        tail_s = min(tail_s, max(0.0, info.duration - src_out))
+        is_split = lead_s > 1e-3 or tail_s > 1e-3
+        grp = f"shot-{i}" if (audio_role != "mute" and info.audio_channels > 0 and not is_split) else None
+
+        shot_meta = {k: sh[k] for k in ("shot_scale", "camera_motion", "camera", "vlm_rating", "act") if k in sh}
+        if "camera" in shot_meta and "camera_motion" not in shot_meta:
+            shot_meta["camera_motion"] = shot_meta["camera"]
+
         vc = populate_clip_from_media(
             TimelineClip(
                 id=f"v1-{i}",
@@ -315,10 +465,14 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 reframe=rf,
                 speed=float(sh.get("speed", 1.0)),
                 linked_group=grp,
+                meta=shot_meta,
             ),
             info, W, H,
         )
         clips.append(vc)
+
+        for alt in (sh.get("alternates") or []):
+            alt_items.append((t, t + length, alt))
 
         if audio_role != "mute" and info.audio_channels > 0:
             try:
@@ -326,11 +480,19 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
             except Exception:
                 st_kind = "stereo"
             layout = "stereo" if st_kind in ("stereo", "silent") and info.audio_channels >= 2 else "dual_mono"
-            a_track = 1 if layout == "stereo" else 2
+            base_track = 1 if layout == "stereo" else 2
+            a_in_f = max(0, t - int(round(lead_s * F)))
+            a_out_f = t + length + int(round(tail_s * F))
+            a_src_in = max(0.0, src_in - (t - a_in_f) / F)
+            a_src_out = min(info.duration, src_out + (a_out_f - (t + length)) / F)
+            # Route split J/L-cut audio onto a free audio lane when it overlaps the previous clip
+            a_track = base_track
+            while prev_audio_end.get(a_track, -1) > a_in_f:
+                a_track += 1
             gain_db = float(sh["gain_db"]) if sh.get("gain_db") is not None else (0.0 if audio_role == "dialogue" else amb_db)
-            if prev_audio_end.get(a_track) == t:
-                transitions.append(Transition(kind="crossfade_3db", track_kind="audio", track_index=a_track, at_frame=t, duration_frames=2))
-            prev_audio_end[a_track] = t + length
+            if prev_audio_end.get(a_track) == a_in_f:
+                transitions.append(Transition(kind="crossfade_3db", track_kind="audio", track_index=a_track, at_frame=a_in_f, duration_frames=2))
+            prev_audio_end[a_track] = a_out_f
             clips.append(TimelineClip(
                 id=f"a{a_track}-{i}",
                 name=sh.get("label") or info.name,
@@ -339,16 +501,17 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 clip_id=info.clip_id,
                 kind="audio",
                 track_index=a_track,
-                tl_in_f=t,
-                tl_out_f=t + length,
-                src_in_s=round(src_in, 4),
-                src_out_s=round(src_out, 4),
+                tl_in_f=a_in_f,
+                tl_out_f=a_out_f,
+                src_in_s=round(a_src_in, 4),
+                src_out_s=round(a_src_out, 4),
                 src_fps=info.fps,
                 src_duration_s=info.duration,
                 audio_channels=info.audio_channels,
                 audio_rate=info.audio_rate or 48000,
                 audio=AudioSettings(role=audio_role, gain_db=gain_db, layout=layout),  # type: ignore[arg-type]
                 linked_group=grp,
+                meta={"j_cut_s": round(lead_s, 3), "l_cut_s": round(tail_s, 3)} if is_split else {},
             ))
         t += length
 
@@ -446,6 +609,51 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
             label_color="Caribbean",
         ))
 
+    # Alternates track: disabled alternate takes/angles placed above all video tracks + markers for 1-click A/B
+    if alt_items:
+        alt_base = max((c.track_index for c in clips if c.kind in ("video", "still")), default=1) + 1
+        alt_lanes: list[int] = []
+        for a_idx, (at_in, at_out, alt) in enumerate(alt_items, 1):
+            ainfo = get_info(alt["path"])
+            acin = float(alt.get("in", 0.0))
+            acout = float(alt.get("out", ainfo.duration))
+            alen = min(at_out - at_in, max(1, int(math.floor((acout - acin) * F + 0.02))))
+            lane = next((li for li, end_f in enumerate(alt_lanes) if end_f <= at_in), None)
+            if lane is None:
+                lane = len(alt_lanes)
+                alt_lanes.append(0)
+            alt_lanes[lane] = at_in + alen
+            ac = populate_clip_from_media(
+                TimelineClip(
+                    id=f"alt-{a_idx}",
+                    name=alt.get("label") or f"ALT: {ainfo.name}",
+                    path=ainfo.path,
+                    kind="still" if ainfo.is_still else "video",
+                    track_index=alt_base + lane,
+                    tl_in_f=at_in,
+                    tl_out_f=at_in + alen,
+                    src_in_s=round(acin, 4),
+                    src_out_s=round(acin + alen / F, 4),
+                    fit_mode=alt.get("fit_mode", "cover"),
+                    reframe=Reframe(
+                        subject_x=float(alt.get("subject_x", 0.5)),
+                        subject_y=float(alt.get("subject_y", 0.5)),
+                        zoom=float(alt.get("zoom", 1.0)),
+                    ),
+                    enabled=False,
+                    label_color="Mango",
+                    meta={"alternate": True, "why": str(alt.get("why") or "opção alternativa")},
+                ),
+                ainfo, W, H,
+            )
+            clips.append(ac)
+            markers.append(Marker(
+                at_s=round(at_in / F, 3),
+                name=f"Alternativa em V{alt_base + lane}",
+                comment=f"{ainfo.name}: {alt.get('why') or 'habilite para comparar'}",
+                color="cyan",
+            ))
+
     ir = TimelineIR(
         name=str(edit.get("name") or "Cláudio — montagem"),
         fps=f"{fps_fr.numerator}/{fps_fr.denominator}",
@@ -453,6 +661,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
         height=H,
         clips=clips,
         transitions=transitions,
-        metadata={"aspect": aspect, "bpm": m["bpm"] if m else None},
+        markers=markers,
+        metadata={"aspect": aspect, "pace": pace, "bpm": m["bpm"] if m else None},
     )
     return ir, warns

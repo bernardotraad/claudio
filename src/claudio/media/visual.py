@@ -234,3 +234,59 @@ def storyboard_from_ir(ir: TimelineIR) -> Image.Image:
     for k, im in enumerate(tiles):
         out.paste(im, ((k % cols) * tw, (k // cols) * th))
     return out
+
+
+def cut_edge_strip(ir: TimelineIR, max_shots: int = 16) -> Image.Image:
+    """Render a 3-frame Cut-Edge Strip (IN · MID · OUT) per active shot so every edit boundary can be inspected visually.
+
+    Shows the OUT frame of shot N directly beside the IN frame of shot N+1 across rows — catches
+    head-raising, camera whips, closed eyes, and jarring motion clashes before importing to Premiere.
+    """
+    F = ir.fps_float
+    portrait = ir.height > ir.width
+    tw = 180 if portrait else 240
+    items = sorted((c for c in ir.video_clips() if c.enabled), key=lambda c: (c.tl_in_f, c.track_index))[:max_shots]
+    if not items:
+        return Image.new("RGB", (420, 120), (20, 20, 20))
+
+    rows_imgs: list[Image.Image] = []
+    target_h = int(tw * ir.height / max(ir.width, 1))
+    font = _font(11)
+
+    for idx, c in enumerate(items, 1):
+        span = max(0.05, c.src_out_s - c.src_in_s)
+        eps = min(0.08, span * 0.1)
+        trio_ts = [
+            ("IN", c.src_in_s + eps),
+            ("MID", (c.src_in_s + c.src_out_s) / 2.0),
+            ("OUT", max(c.src_in_s + eps, c.src_out_s - eps)),
+        ]
+        strip = Image.new("RGB", (tw * 3 + 12, target_h + 24), (16, 18, 22))
+        dr = ImageDraw.Draw(strip)
+        meta_bits = " ".join(
+            str(c.meta[k]) for k in ("shot_scale", "camera_motion") if c.meta.get(k)
+        )
+        hdr = f"#{idx} V{c.track_index} {c.tl_in_f / F:.2f}s ({c.duration_f / F:.2f}s) · {c.name[:24]}" + (f" [{meta_bits}]" if meta_bits else "")
+        dr.text((6, 4), hdr, fill=(245, 220, 90), font=font)
+        for k, (tag, t) in enumerate(trio_ts):
+            try:
+                if c.kind == "still":
+                    im = Image.open(config.local_path(c.path)).convert("RGB")
+                else:
+                    im = grab(c.path, t, 480, int(c.rotation_deg))
+                im = im.resize((tw, target_h), Image.Resampling.LANCZOS)
+            except Exception:
+                im = Image.new("RGB", (tw, target_h), (40, 20, 20))
+            _label(im, [f"{tag} {t:.2f}s"], font)
+            strip.paste(im, (4 + k * (tw + 2), 20))
+        # Red divider bar at bottom marking the cut edge into the next shot
+        dr.line([(0, target_h + 23), (tw * 3 + 12, target_h + 23)], fill=(210, 60, 60), width=2)
+        rows_imgs.append(strip)
+
+    cols = 2 if len(rows_imgs) > 4 else 1
+    rw, rh = rows_imgs[0].size
+    nrows = math.ceil(len(rows_imgs) / cols)
+    out = Image.new("RGB", (cols * rw, nrows * rh), (12, 12, 14))
+    for i, r_im in enumerate(rows_imgs):
+        out.paste(r_im, ((i % cols) * rw, (i // cols) * rh))
+    return out

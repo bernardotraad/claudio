@@ -19,7 +19,7 @@ from claudio.dsp import autocut, captions as cap_dsp
 from claudio.dsp import cleanup, multicam, music, qc, sfx, stereo, takes
 from claudio.extras import grammar, slowmo
 from claudio.knowledge import bench, clients, learn, recipes
-from claudio.media import clip_search, indexer, people as people_mod, visual
+from claudio.media import clip_search, describe, indexer, people as people_mod, visual
 from claudio.media.probe import probe_media
 from claudio.media.store import JobStore
 from claudio.motion import captions_render, mogrt, renderer, voiceover
@@ -27,6 +27,7 @@ from claudio.timeline.diff import adopt_timeline, diff_timelines
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
 from claudio.timeline.ir import Reframe, TimelineIR
 from claudio.timeline.prproj import read_premiere_captions, write_srt
+from claudio.timeline.validate import editorial_warnings
 
 DAEMON_URL = f"http://127.0.0.1:{config.env('PORT', '7788')}"
 
@@ -78,10 +79,12 @@ def media_index(
     camera: str | None = None,
     language: str = "pt",
     vocabulary: str | None = None,
+    model: str | None = None,
+    wake: bool = True,
     force: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Indexar ou descarregar material. action: 'folder' | 'clip' | 'status' | 'ingest_card'."""
+    """Indexar, decupar via VLM local (3060 + WoL) ou descarregar cartão. action: 'folder' | 'clip' | 'describe' | 'status' | 'ingest_card'."""
     root = job_root or (str(config.job_of(folder or path or ".")) if (folder or path) else ".")
     if action == "ingest_card":
         if not card:
@@ -90,6 +93,8 @@ def media_index(
     store = JobStore(root)
     if action == "status":
         return {"jobs": store.list_jobs(), "clips_indexed": len(store.list_clips(indexed_only=True))}
+    if action == "describe":
+        return describe.describe_job(store, model=model, wake=wake, force=force)
     if action == "clip":
         if not path:
             raise ValueError("path obrigatório")
@@ -253,7 +258,7 @@ def analyze_takes(job_root: str, path: str, pause_gap: float = 0.7, prefer: str 
 
 @mcp.tool()
 def analyze_broll(job_root: str, path: str, min_len: float = 1.5) -> dict[str, Any]:
-    """Encontra janelas de b-roll estáveis, nítidas e bem expostas, com sugestão de face-aware reframe."""
+    """Sub-janelas limpas de b-roll (poda pontas tremidas/desfocadas, mede jerk + foco absoluto e funde notas do VLM local)."""
     import numpy as np
     store = JobStore(job_root)
     rec = store.get_clip_by_path(path)
@@ -263,7 +268,8 @@ def analyze_broll(job_root: str, path: str, min_len: float = 1.5) -> dict[str, A
     if not qp.is_file():
         raise FileNotFoundError("Análise de imagem ausente — rode media_index primeiro")
     cuts = (rec.get("picture") or {}).get("cuts_sec") or []
-    return takes.broll_windows(np.load(qp), cuts, min_len=min_len)
+    vlm_logs = [lg for lg in store.get_logs(rec["clip_id"]) if lg.get("source") == describe.VLM_SOURCE]
+    return takes.broll_windows(np.load(qp), cuts, min_len=min_len, vlm_logs=vlm_logs or None)
 
 
 @mcp.tool()
@@ -336,11 +342,12 @@ def premiere_build_sequence(
     payload = {
         **exp,
         "fit_warnings": warns,
+        "editorial_warnings": [w.model_dump() for w in editorial_warnings(ir)],
         "imported": imported,
         "artifact": {"kind": "sequence_xml", "label": ir.name, "path": exp["nle_path"]},
     }
     if storyboard:
-        sb = visual.storyboard_from_ir(ir)
+        sb = visual.cut_edge_strip(ir)
         return [Image(data=visual.to_jpeg(sb, max_side=2400), format="jpeg"), json.dumps(payload, ensure_ascii=False)]
     return payload
 
@@ -398,7 +405,9 @@ def premiere_qc(
         return {**res, "artifact": {"kind": "sequence_xml", "label": res["sequence"], "path": res["nle_path"]}}
     ir = read_fcp7(xml_path)
     if action == "qc":
-        return qc.qc_timeline(ir, platform=platform)
+        res = qc.qc_timeline(ir, platform=platform)
+        res["editorial_warnings"] = [w.model_dump() for w in editorial_warnings(ir)]
+        return res
     if action == "slowmo":
         out = out_xml or str(Path(config.local_path(xml_path)).with_stem(Path(xml_path).stem + " (câmera lenta)"))
         new_ir, rep = slowmo.apply_slowmo(ir, Path(out).parent / "claudio_slowmo", dry_run=dry_run)

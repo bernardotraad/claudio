@@ -143,3 +143,83 @@ def prepare_and_validate(ir: TimelineIR, auto_fix: bool = True) -> tuple[Timelin
 
     report = ValidationReport(ok=not any(i.severity == "error" for i in issues), issues=issues)
     return out_ir, report
+
+
+_OPPOSING_MOTION = {
+    ("pan_l", "pan_r"),
+    ("pan_r", "pan_l"),
+    ("tilt_u", "tilt_d"),
+    ("tilt_d", "tilt_u"),
+}
+
+
+def editorial_warnings(ir: TimelineIR) -> list[ValidationIssue]:
+    """Deterministic craft-grammar review on the cut (shot-scale variety, motion flow, pacing, duplicates)."""
+    issues: list[ValidationIssue] = []
+    F = ir.fps_float
+    pace = str((ir.metadata or {}).get("pace") or "medium").lower()
+    spine = sorted((c for c in ir.video_clips() if c.enabled and c.track_index == 1), key=lambda x: x.tl_in_f)
+
+    same_scale_run = 1
+    for i, c in enumerate(spine):
+        dur_s = c.duration_f / F
+        if pace != "hype" and c.kind == "video" and 0.15 < dur_s < 0.9:
+            issues.append(ValidationIssue(
+                severity="warning",
+                code="short_shot",
+                message=f"Plano muito curto ({dur_s:.2f}s) em V1 ({c.name}) fora de ritmo hype — difícil de ler.",
+                clip_id=c.id, track="V1", at_frame=c.tl_in_f,
+            ))
+
+        if i == 0:
+            continue
+        prev = spine[i - 1]
+        # 1. Opposing camera motion clash (pan_l -> pan_r)
+        m_prev = str(prev.meta.get("camera_motion") or prev.meta.get("camera") or "")
+        m_cur = str(c.meta.get("camera_motion") or c.meta.get("camera") or "")
+        if (m_prev, m_cur) in _OPPOSING_MOTION:
+            issues.append(ValidationIssue(
+                severity="warning",
+                code="motion_clash",
+                message=f"Choque de movimento entre {prev.name} ({m_prev}) e {c.name} ({m_cur}) — considere um plano estático/detalhe no meio.",
+                clip_id=c.id, track="V1", at_frame=c.tl_in_f,
+            ))
+
+        # 2. Monotonous shot scale (3+ consecutive identical scales)
+        s_prev = str(prev.meta.get("shot_scale") or "")
+        s_cur = str(c.meta.get("shot_scale") or "")
+        if s_cur and s_cur == s_prev:
+            same_scale_run += 1
+            if same_scale_run >= 3:
+                issues.append(ValidationIssue(
+                    severity="warning",
+                    code="monotone_scale",
+                    message=f"{same_scale_run} planos '{s_cur}' seguidos até {c.name} — varie a escala (aberto ↔ médio ↔ detalhe).",
+                    clip_id=c.id, track="V1", at_frame=c.tl_in_f,
+                ))
+        else:
+            same_scale_run = 1
+
+        # 3. Back-to-back jump cut on identical file with tiny jump
+        if prev.path == c.path and abs(c.src_in_s - prev.src_out_s) < 1.2 and c.tl_in_f == prev.tl_out_f:
+            z_prev = prev.transform.scale_pct if prev.transform else 100.0
+            z_cur = c.transform.scale_pct if c.transform else 100.0
+            if abs(z_cur - z_prev) < 4.0:
+                issues.append(ValidationIssue(
+                    severity="warning",
+                    code="unmotivated_jump_cut",
+                    message=f"Jump cut no mesmo arquivo ({c.name}) sem variação de escala/ângulo ou b-roll cobrindo.",
+                    clip_id=c.id, track="V1", at_frame=c.tl_in_f,
+                ))
+
+    # 4. Check J/L-cut variety in dialogue edits (hint if 6+ dialogue shots have zero J/L split)
+    dlg = [c for c in ir.audio_clips() if c.enabled and c.audio.role == "dialogue"]
+    if len(dlg) >= 6 and not any(c.meta.get("j_cut_s") or c.meta.get("l_cut_s") for c in dlg):
+        issues.append(ValidationIssue(
+            severity="warning",
+            code="flat_cuts_only",
+            message="Todos os cortes de fala são secos (sem J-cut/L-cut) — usar audio_lead_s/audio_tail_s suaviza a narrativa.",
+            track="A1",
+        ))
+
+    return issues

@@ -16,12 +16,12 @@ ferramentas: ["media_index", "premiere_sync_multicam", "media_search", "media_in
 4. MÚSICA: faixa calma, sem drop, baixa por baixo da fala. Sem música também funciona bem para institucional.
 5. ABERTURA E FECHAMENTO: abre com b-roll + a frase mais forte, ou com a pessoa direto · cartela final/logo.
 
-## Etapas
+## Etapas (3 marcos)
 
 1. Duas câmeras na mesma pessoa (aberto + fechado) ou gravador externo: `premiere_sync_multicam(action='sync', correct_drift=True)`.
-2. DECUPAGEM: `media_index` → `analyze_takes` (melhor take = normalmente o último completo; take criticado fora) · `media_search(kind='speech'|'visual'|'people')` · `analyze_broll` + `media_inspect(view='contact_sheet')` para cobrir cada tema.
-3. ESTRUTURA: abertura → blocos por tema (uma ideia por bloco, fala inteira sem picotar) → fechamento → cartela. Com duas câmeras, alterne o ângulo na mudança de ideia ou para esconder cortes; com uma câmera, cubra o corte com b-roll.
-4. `premiere_build_sequence(storyboard=True)` com `cut_on: "none"` → OLHAR o storyboard → importar no Premiere.
+2. **Selects limpos:** `media_index(action='folder')` → `media_index(action='describe')` (tira 2×2 na 3060 com `gemma4:12b`) → `analyze_takes` (melhor take = normalmente o último completo; take criticado fora) · `media_search(kind='speech'|'visual'|'people')` · `analyze_broll` (só sub-trechos limpos, priorizando ★4–5).
+3. **Escaleta / Paper Edit:** proponha a estrutura (abertura → blocos por tema → fechamento → cartela) e quais apoios cobrem cada ideia antes de montar a timeline.
+4. **Rough Cut:** `premiere_build_sequence(storyboard=True)` com `cut_on: "none"`, **J/L-cuts** (`audio_lead_s`/`audio_tail_s` entre 0,4 e 1,0 s) e `alternates` para 2º ângulo ou plano alternativo → OLHAR o **Cut-Edge Strip (IN·MID·OUT)** e resolver `editorial_warnings` → importar no Premiere.
 5. LOWER THIRDS: `overlays(action='craft_rules')` → `overlays(action='lower_third')` (3–4 s, .mov com alpha na trilha nova do topo, na primeira vez que cada pessoa aparece).
 6. Revisão de fala: `audio_tools(action='clean_speech', pace='medio')` (ou `solto` se a pessoa fala pausadamente); zoom só se pedido, nunca no lugar da segunda câmera.
 

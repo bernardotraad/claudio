@@ -23,7 +23,7 @@ from claudio.daemon.chat import ChatSession
 from claudio.daemon.premiere_hub import PremiereHub
 from claudio.dsp import autocut, cleanup, multicam, qc, sfx, stereo
 from claudio.knowledge import recipes
-from claudio.media import clip_search, indexer
+from claudio.media import clip_search, describe, indexer
 from claudio.media.store import JobStore
 from claudio.motion import captions_render
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
@@ -142,6 +142,26 @@ def create_app() -> FastAPI:
             )
             await hub.emit_progress("index", 1.0, f"{res['indexed']}/{res['total']} clipes", state="done")
             return {"ok": True, **res}
+
+        if action == "describe":
+            if not job_root:
+                raise HTTPException(400, "job_root obrigatório")
+            store = JobStore(job_root)
+            loop = asyncio.get_running_loop()
+
+            def _dprog(frac: float, label: str) -> None:
+                asyncio.run_coroutine_threadsafe(hub.emit_progress("describe", frac, label), loop)
+
+            res = await asyncio.to_thread(
+                describe.describe_job,
+                store,
+                model=payload.get("model"),
+                wake=bool(payload.get("wake", True)),
+                force=bool(payload.get("force", False)),
+                progress=_dprog,
+            )
+            await hub.emit_progress("describe", 1.0, f"{res.get('clips_curated', 0)} clipes decupados", state="done")
+            return res
 
         if action == "qc":
             xml = payload.get("xml_path")

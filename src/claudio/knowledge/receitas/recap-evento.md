@@ -11,9 +11,13 @@ verificar: {"plataforma": "reels"}
 1. Duração alvo, formato (9:16 ou 16:9) e música escolhida.
 2. Momentos obrigatórios (palco, público, marca, fechamento).
 
-## Etapas
-1. `media_index` + `analyze_music` (downbeats, seções e drop).
-2. `analyze_broll` + `media_search` para separar melhores planos estáveis, nítidos e com energia.
-3. Gancho forte no início; restante em ordem cronológica crescendo até o drop.
-4. `premiere_build_sequence` com `cut_on="beat"`.
-5. `premiere_qc`.
+## Etapas (3 marcos)
+1. **Selects limpos & Mapa musical:** `media_index(action="folder")` → `media_index(action="describe")` (tira 2×2 na 3060 filtrando tremido/desfocado e marcando *hero shots* ★4–5) → `analyze_music(action="map")` (downbeats, seções e drop) + `analyze_broll`.
+2. **Escaleta por ato musical:** proponha o arco antes de montar — abertura (gancho forte + ambientação calma) → construção (ritmo médio, alternando `aberto ↔ médio ↔ detalhe`) → **drop** (guarde os melhores *hero shots* ★5 aqui, 1–2 tempos cada) → fechamento desacelerando.
+3. **Rough Cut:** `premiere_build_sequence(storyboard=True)` com `cut_on="beat"`, `shot_scale` e `camera_motion` preenchidos em cada plano, e `alternates` nos melhores momentos para o editor escolher em 1 clique. Olhe o **Cut-Edge Strip (IN·MID·OUT)** e elimine choques de movimento (`motion_clash`).
+4. `premiere_qc`.
+
+## Regras de gosto
+- Movimento conversa com movimento: não cole `pan_l` direto em `pan_r`.
+- Guarde o plano mais forte (★5) para o drop; nunca repita o mesmo plano.
+- Termine no último tempo forte da música, deixando a imagem respirar no fechamento.
