@@ -310,13 +310,45 @@ def premiere_state(xml_path: str | None = None, prproj: str | None = None) -> di
         return {"source": "offline", "error": str(e)}
 
 
+def _default_export_xml_path() -> Path:
+    import re as _re
+    import tempfile
+    import time
+
+    st = _daemon_rpc("getState")
+    proj = st.get("project")
+    seq = st.get("sequence") or "sequencia"
+    safe = _re.sub(r'[\\/:*?"<>|]+', "_", str(seq)).strip("_")[:60] or "sequencia"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    if proj:
+        bdir = Path(config.local_path(str(proj))).parent / "claudio_backups"
+    else:
+        bdir = Path(tempfile.gettempdir()) / "claudio_backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    return bdir / f"{safe}_{stamp}.xml"
+
+
 @mcp.tool()
 def premiere_ops(operations: list[dict[str, Any]], label: str = "Cláudio", dry_run: bool = False) -> dict[str, Any]:
-    """Operações atômicas no Premiere Pro (Ctrl+Z único) via UXP.
-    Ops: overwrite_clip, insert_clip, move_clip (delta_s|new_start_s), trim_clip (new_start_s/end/in/out), remove_clip (ripple), set_motion (scale_pct, rotation_deg, position_x/y 0..1, opacity_pct), set_clip_volume (audio_track, clip_index|'all', gain_db), set_volume_keyframes, set_track_state (video|audio|caption, muted, locked), set_clip_enabled, list_sequences, set_active_sequence, duplicate_sequence, set_playhead (at_s), add_marker, import_media, open_in_source, import_xml, export_xml, add_caption_track, save_project."""
+    """Operações atômicas no Premiere Pro (Ctrl+Z único) via UXP. Índices 0-based (V1=0, A1=0, C1=0, clip_index=0).
+    Ops: overwrite_clip, insert_clip, move_clip (delta_s|new_start_s), trim_clip (new_start_s/end/in/out), remove_clip (ripple), set_motion (scale_pct, rotation_deg, position_x/y 0..1, opacity_pct), set_clip_volume (audio_track, clip_index|'all', gain_db), set_volume_keyframes, set_track_state (video|audio|caption, muted, locked), set_clip_enabled, list_sequences, set_active_sequence, duplicate_sequence, set_playhead (at_s), add_marker, import_media, open_in_source, import_xml, export_xml (path opcional), add_caption_track, save_project."""
+    norm_ops: list[dict[str, Any]] = []
+    exported_paths: list[str] = []
+    for op in operations:
+        item = dict(op)
+        if item.get("op") == "export_xml":
+            raw_p = item.get("path") or item.get("out_path")
+            out_p = Path(config.local_path(str(raw_p))) if raw_p else _default_export_xml_path()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            item["path"] = config.nle_path(out_p)
+            exported_paths.append(item["path"])
+        norm_ops.append(item)
     if dry_run:
-        return {"dry_run": True, "label": label, "operations_count": len(operations), "operations": operations}
-    return _daemon_rpc("executeOps", {"label": label, "operations": operations})
+        return {"dry_run": True, "label": label, "operations_count": len(norm_ops), "operations": norm_ops}
+    res = _daemon_rpc("executeOps", {"label": label, "operations": norm_ops})
+    if exported_paths:
+        res["exported_xml"] = exported_paths[-1]
+    return res
 
 
 @mcp.tool()
@@ -414,7 +446,12 @@ def premiere_qc(
         ]
         return pace
     if not xml_path:
-        raise ValueError("xml_path obrigatório")
+        if action == "qc":
+            out_p = _default_export_xml_path()
+            _daemon_rpc("exportXml", {"path": config.nle_path(out_p)})
+            xml_path = str(out_p)
+        else:
+            raise ValueError("xml_path obrigatório")
     if action == "flatten":
         out = out_xml or str(Path(config.local_path(xml_path)).with_stem(Path(xml_path).stem + " (sem aninhadas)"))
         res = flatten_fcp7(xml_path, out)
@@ -423,6 +460,7 @@ def premiere_qc(
     if action == "qc":
         res = qc.qc_timeline(ir, platform=platform)
         res["editorial_warnings"] = [w.model_dump() for w in editorial_warnings(ir)]
+        res["xml_path"] = config.nle_path(xml_path)
         return res
     if action == "slowmo":
         out = out_xml or str(Path(config.local_path(xml_path)).with_stem(Path(xml_path).stem + " (câmera lenta)"))
