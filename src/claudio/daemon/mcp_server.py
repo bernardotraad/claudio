@@ -297,7 +297,7 @@ def analyze_music(
 
 @mcp.tool()
 def premiere_state(xml_path: str | None = None, prproj: str | None = None) -> dict[str, Any]:
-    """Estado ao vivo do Premiere via plugin UXP (projeto, sequência, trilhas, playhead, seleção) ou leitura de XML/.prproj."""
+    """Estado ao vivo do Premiere via plugin UXP (projeto, sequência ativa, lista de sequências, trilhas V/A/C, playhead, seleção) ou leitura de XML/.prproj."""
     if xml_path:
         ir = read_fcp7(xml_path)
         return {"source": "xml", "name": ir.name, "fps": ir.fps, "size": f"{ir.width}x{ir.height}", "duration_s": ir.duration_s, "clips": len(ir.clips), "markers": [m.model_dump() for m in ir.markers]}
@@ -305,15 +305,15 @@ def premiere_state(xml_path: str | None = None, prproj: str | None = None) -> di
         from claudio.timeline.prproj import list_sequences
         return {"source": "prproj", "sequences": list_sequences(prproj)}
     try:
-        return {"source": "uxp_live", **_daemon_rpc("getState")}
+        return {"source": "uxp_live", **_daemon_rpc("getState", {"include_sequences": True})}
     except Exception as e:
         return {"source": "offline", "error": str(e)}
 
 
 @mcp.tool()
 def premiere_ops(operations: list[dict[str, Any]], label: str = "Cláudio", dry_run: bool = False) -> dict[str, Any]:
-    """Executa operações atômicas no Premiere Pro dentro de UMA transação (Ctrl+Z único) via plugin UXP.
-    Op types: overwrite_clip, insert_clip, move_clip, trim_clip, set_motion, set_volume_keyframes, add_marker, import_media, open_in_source, import_xml."""
+    """Operações atômicas no Premiere Pro (Ctrl+Z único) via UXP.
+    Ops: overwrite_clip, insert_clip, move_clip (delta_s|new_start_s), trim_clip (new_start_s/end/in/out), remove_clip (ripple), set_motion (scale_pct, rotation_deg, position_x/y 0..1, opacity_pct), set_clip_volume (audio_track, clip_index|'all', gain_db), set_volume_keyframes, set_track_state (video|audio|caption, muted, locked), set_clip_enabled, list_sequences, set_active_sequence, duplicate_sequence, set_playhead (at_s), add_marker, import_media, open_in_source, import_xml, export_xml, add_caption_track, save_project."""
     if dry_run:
         return {"dry_run": True, "label": label, "operations_count": len(operations), "operations": operations}
     return _daemon_rpc("executeOps", {"label": label, "operations": operations})
