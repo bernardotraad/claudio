@@ -278,8 +278,13 @@ def is_proxy(path: str | Path) -> bool:
 
 # ───────────────────────────── subprocess & HTTPS ─────────────────────────────
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
+
+
 def run_cmd(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
     """Run an external binary (ffmpeg/ffprobe/etc.) raising with stderr tail on failure."""
+    if NO_WINDOW:
+        kw.setdefault("creationflags", NO_WINDOW)
     r = subprocess.run(cmd, capture_output=True, **kw)
     if r.returncode:
         err = (r.stderr.decode("utf-8", "replace") if isinstance(r.stderr, bytes) else str(r.stderr or ""))

@@ -135,3 +135,20 @@ def test_per_project_chat_history_persists_and_resets(tmp_path: Path):
     c2.post("/api/chat/reset", json={"project": str(proj)})
     res2 = c2.get("/api/chat/history", params={"project": str(proj)}).json()
     assert res2["session_id"] is None and res2["events"] == []
+
+
+def test_windows_native_cli_wrapping_and_mcp_command():
+    from claudio.daemon.chat import _cli_exec_argv, _mcp_server_command
+
+    # npm .cmd shims on Windows get wrapped via cmd.exe /c; native .exe and POSIX pass through untouched
+    wrapped = _cli_exec_argv([r"C:\Users\b\AppData\Roaming\npm\gemini.cmd", "-p", "oi"], is_win=True)
+    assert wrapped[0].lower().endswith("cmd.exe") and wrapped[1] == "/c" and wrapped[2].endswith("gemini.cmd")
+
+    direct_exe = _cli_exec_argv([r"C:\Users\b\.local\bin\claude.exe", "-p"], is_win=True)
+    assert direct_exe == [r"C:\Users\b\.local\bin\claude.exe", "-p"]
+
+    posix = _cli_exec_argv(["/opt/homebrew/bin/gemini", "-p", "oi"], is_win=False)
+    assert posix == ["/opt/homebrew/bin/gemini", "-p", "oi"]
+
+    cmd, args = _mcp_server_command()
+    assert cmd and isinstance(args, list)

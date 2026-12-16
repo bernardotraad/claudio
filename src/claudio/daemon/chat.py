@@ -93,10 +93,55 @@ def get_api_key(name: str, *env_names: str) -> str | None:
 
 
 def _find_cli(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
-    for cand in (*extra_paths, f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", os.path.expanduser(f"~/.local/bin/{name}"), shutil.which(name)):
+    cands: list[str | None] = [*extra_paths, shutil.which(name)]
+    if config.IS_WIN:
+        appdata = os.environ.get("APPDATA", "")
+        localapp = os.environ.get("LOCALAPPDATA", "")
+        home_bin = os.path.expanduser("~/.local/bin")
+        for ext in (".exe", ".cmd", ".bat"):
+            cands.append(os.path.join(home_bin, f"{name}{ext}"))
+            if appdata:
+                cands.append(os.path.join(appdata, "npm", f"{name}{ext}"))
+            if localapp:
+                cands.append(os.path.join(localapp, "Programs", name, f"{name}{ext}"))
+    else:
+        cands.extend([f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", os.path.expanduser(f"~/.local/bin/{name}")])
+    for cand in cands:
         if cand and os.path.isfile(str(cand)):
             return str(cand)
     return None
+
+
+def _mcp_server_command() -> tuple[str, list[str]]:
+    """Resolve `claudio-mcp` binary cross-platform (macOS, WSL, native Windows .exe) with `python -m` fallback."""
+    exe_name = "claudio-mcp.exe" if config.IS_WIN else "claudio-mcp"
+    cand = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), exe_name)
+    if cand and os.path.isfile(cand):
+        return cand, []
+    return os.sys.executable, ["-m", "claudio.daemon.mcp_server"]
+
+
+def _cli_exec_argv(args: list[str], *, is_win: bool | None = None) -> list[str]:
+    """On native Windows, wrap .cmd/.bat CLI shims (npm globals) via `cmd.exe /c` for create_subprocess_exec."""
+    win = config.IS_WIN if is_win is None else is_win
+    if win and args and str(args[0]).lower().endswith((".cmd", ".bat")):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", *args]
+    return list(args)
+
+
+async def _spawn_cli(args: list[str], *, cwd: str | None = None, use_stdin: bool = False):
+    argv = _cli_exec_argv(args)
+    kw: dict[str, Any] = {
+        "cwd": cwd if (cwd and os.path.isdir(cwd)) else None,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "limit": 64 * 1024 * 1024,
+    }
+    if use_stdin:
+        kw["stdin"] = asyncio.subprocess.PIPE
+    if config.NO_WINDOW:
+        kw["creationflags"] = config.NO_WINDOW
+    return await asyncio.create_subprocess_exec(*argv, **kw)
 
 
 def _find_claude_exe() -> str | None:
@@ -167,8 +212,8 @@ def providers_status() -> dict[str, Any]:
 
 
 def _write_lean_mcp_config() -> Path:
-    exe = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), "claudio-mcp")
-    cfg = {"mcpServers": {"claudio": {"command": exe, "args": []}}}
+    cmd, args = _mcp_server_command()
+    cfg = {"mcpServers": {"claudio": {"command": cmd, "args": args}}}
     p = Path(tempfile.gettempdir()) / "claudio-v2-panel-mcp.json"
     p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     return p
@@ -438,14 +483,7 @@ class ChatSession:
         cwd = config.local_path(job_root) if job_root else (
             str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else os.path.expanduser("~")
         )
-        self._proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=cwd if os.path.isdir(cwd) else None,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=64 * 1024 * 1024,
-        )
+        self._proc = await _spawn_cli(args, cwd=cwd, use_stdin=True)
         assert self._proc.stdin and self._proc.stdout
         self._proc.stdin.write(prompt.encode("utf-8"))
         await self._proc.stdin.drain()
@@ -513,7 +551,7 @@ class ChatSession:
 
     async def _send_gemini_cli(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
         exe = _find_cli("gemini") or "gemini"
-        mcp_exe = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), "claudio-mcp")
+        mcp_cmd, mcp_args = _mcp_server_command()
         cwd = config.local_path(job_root) if job_root else (
             str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else tempfile.gettempdir()
         )
@@ -528,19 +566,13 @@ class ChatSession:
             except ValueError:
                 cur_cfg = {}
         servers = dict(cur_cfg.get("mcpServers") or {})
-        servers["claudio"] = {"command": mcp_exe, "args": []}
+        servers["claudio"] = {"command": mcp_cmd, "args": mcp_args}
         cur_cfg["mcpServers"] = servers
         gsettings.write_text(json.dumps(cur_cfg, indent=2), encoding="utf-8")
 
         prompt = self._compact_context() + text
         args = [exe, "-p", prompt, "--output-format", "stream-json", "--model", model, "--yolo"]
-        self._proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(gem_dir.parent),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=64 * 1024 * 1024,
-        )
+        self._proc = await _spawn_cli(args, cwd=str(gem_dir.parent))
         assert self._proc.stdout
         reply_chunks: list[str] = []
         async for raw_line in self._proc.stdout:
@@ -636,7 +668,7 @@ class ChatSession:
 
     async def _send_codex_cli(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
         exe = _find_cli("codex") or "codex"
-        mcp_exe = shutil.which("claudio-mcp") or os.path.join(os.path.dirname(os.sys.executable), "claudio-mcp")
+        mcp_cmd, mcp_args = _mcp_server_command()
         cwd = config.local_path(job_root) if job_root else (
             str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else os.path.expanduser("~")
         )
@@ -645,16 +677,12 @@ class ChatSession:
             exe, "exec",
             "--json",
             "-m", model,
-            "-c", f'mcp_servers.claudio.command="{mcp_exe}"',
-            prompt,
+            "-c", f"mcp_servers.claudio.command={json.dumps(mcp_cmd)}",
         ]
-        self._proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=cwd if os.path.isdir(cwd) else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=64 * 1024 * 1024,
-        )
+        if mcp_args:
+            args.extend(["-c", f"mcp_servers.claudio.args={json.dumps(mcp_args)}"])
+        args.append(prompt)
+        self._proc = await _spawn_cli(args, cwd=cwd)
         assert self._proc.stdout
         reply_chunks: list[str] = []
         async for raw_line in self._proc.stdout:

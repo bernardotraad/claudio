@@ -64,7 +64,7 @@ def package_uxp_ccx(out_ccx: str | Path | None = None, rebuild: bool = False) ->
         "plugin_id": plugin_id,
         "manifest": str(dist_dir / "manifest.json"),
         "how_to_install": (
-            f"macOS: abra {out} (duplo clique ou `open {out}`) para instalar via Creative Cloud, "
+            f"macOS / Windows: abra {out} (duplo clique) para instalar via Creative Cloud, "
             f"ou carregue {dist_dir / 'manifest.json'} no Adobe UXP Developer Tool."
         ),
     }
@@ -103,7 +103,14 @@ def install_autostart(enable: bool = True) -> dict[str, Any]:
         if not enable:
             subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
             return {"ok": True, "enabled": False, "task": task_name}
-        cmd = ["schtasks", "/Create", "/SC", "ONLOGON", "/TN", task_name, "/TR", f'"{daemon_exe}"', "/F"]
+        # Prefer pythonw.exe so the daemon runs silently in the background with no console window on logon
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        if pyw.is_file():
+            tr = f'"{pyw}" -m claudio.daemon.app'
+        else:
+            win_exe = shutil.which("claudio-daemon") or str(Path(sys.executable).with_name("claudio-daemon.exe"))
+            tr = f'"{win_exe}"'
+        cmd = ["schtasks", "/Create", "/SC", "ONLOGON", "/TN", task_name, "/TR", tr, "/F"]
         r = subprocess.run(cmd, capture_output=True, text=True)
-        return {"ok": r.returncode == 0, "enabled": True, "task": task_name, "output": r.stdout.strip() or r.stderr.strip()}
+        return {"ok": r.returncode == 0, "enabled": True, "task": task_name, "command": tr, "output": r.stdout.strip() or r.stderr.strip()}
     return {"ok": False, "error": "Autostart suportado em macOS (LaunchAgent) e Windows (Task Scheduler)."}
