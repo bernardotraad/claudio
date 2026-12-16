@@ -299,6 +299,7 @@ class ChatSession:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=64 * 1024 * 1024,
         )
         assert self._proc.stdin and self._proc.stdout
         self._proc.stdin.write(prompt.encode("utf-8"))
@@ -386,6 +387,7 @@ class ChatSession:
             cwd=str(gem_dir.parent),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=64 * 1024 * 1024,
         )
         assert self._proc.stdout
         reply_chunks: list[str] = []
@@ -498,6 +500,7 @@ class ChatSession:
             cwd=cwd if os.path.isdir(cwd) else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=64 * 1024 * 1024,
         )
         assert self._proc.stdout
         reply_chunks: list[str] = []
