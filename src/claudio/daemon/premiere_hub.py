@@ -31,6 +31,7 @@ class PremiereHub:
             "updated_at": 0.0,
         }
         self.artifacts: list[dict[str, Any]] = []
+        self.active_progress: dict[str, Any] | None = None
 
     @property
     def is_premiere_connected(self) -> bool:
@@ -88,6 +89,8 @@ class PremiereHub:
         await ws.accept()
         self._panels.add(ws)
         await ws.send_json({"type": "premiere_state", "state": self.state})
+        if self.active_progress:
+            await ws.send_json(self.active_progress)
         if self.artifacts:
             await ws.send_json({"type": "artifacts_snapshot", "artifacts": self.artifacts[-20:]})
 
@@ -111,11 +114,21 @@ class PremiereHub:
         await self.broadcast_panel({"type": "artifact", "artifact": entry})
         return entry
 
-    async def emit_progress(self, kind: str, fraction: float, label: str, state: str = "running") -> None:
-        await self.broadcast_panel({
+    async def emit_progress(
+        self,
+        kind: str,
+        fraction: float,
+        label: str,
+        state: str = "running",
+        title: str = "",
+    ) -> None:
+        ev = {
             "type": "progress",
             "kind": kind,
+            "title": title,
             "fraction": round(max(0.0, min(1.0, fraction)), 3),
             "label": label,
             "state": state,
-        })
+        }
+        self.active_progress = ev if state == "running" else None
+        await self.broadcast_panel(ev)

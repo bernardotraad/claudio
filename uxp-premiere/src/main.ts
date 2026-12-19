@@ -67,9 +67,25 @@ function formatElapsed(ms: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function setActivity(active: boolean, label = "", fraction: number | null = null) {
+const LOCAL_ACTION_META: Record<string, { title: string; start: string }> = {
+  index: { title: "Analisando brutos", start: "Varrendo vídeos, áudio e fala para o índice local…" },
+  describe: { title: "Decupando na RTX 3060", start: "Conectando ao Ollama / Wake-on-LAN…" },
+  stereo: { title: "Corrigindo estéreo", start: "Exportando XML da sequência ativa…" },
+  clean_speech: { title: "Limpando falas e pausas", start: "Exportando XML da sequência ativa…" },
+  sfx: { title: "Aplicando SFX nos cortes", start: "Exportando XML da sequência ativa…" },
+  flatten: { title: "Desaninhando sequência", start: "Exportando XML da sequência ativa…" },
+  captions_srt: { title: "Gerando legendas SRT", start: "Exportando XML da sequência ativa…" },
+  qc: { title: "QC antes de exportar", start: "Exportando XML da sequência ativa…" },
+  multicam_sync: { title: "Sincronizando multicam", start: "Lendo áudio das câmeras…" },
+  autocut: { title: "Corte automático multicam", start: "Analisando microfone ativo…" },
+};
+
+function setActivity(active: boolean, title = "", fraction: number | null = null, detail = "") {
   const bar = $("#progress-wrap");
   const fill = $("#progress-fill");
+  const titleEl = $("#progress-title");
+  const detailEl = $("#progress-detail");
+  const pctEl = $("#progress-pct");
   const sendBtn = $("#btn-send");
   const stopBtn = $("#btn-stop");
 
@@ -77,6 +93,9 @@ function setActivity(active: boolean, label = "", fraction: number | null = null
     bar.style.display = "none";
     bar.classList.remove("indeterminate");
     fill.style.width = "0%";
+    titleEl.textContent = "";
+    detailEl.textContent = "";
+    pctEl.textContent = "";
     activityStartMs = null;
     if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
     sendBtn.classList.remove("disabled");
@@ -86,12 +105,22 @@ function setActivity(active: boolean, label = "", fraction: number | null = null
   }
 
   bar.style.display = "block";
-  if (label) $("#progress-text").textContent = label;
+  if (title) titleEl.textContent = title;
+  if (detail) {
+    detailEl.textContent = detail;
+    detailEl.style.display = "block";
+  } else if (!detailEl.textContent) {
+    detailEl.style.display = "none";
+  }
+
   if (fraction != null && fraction >= 0) {
+    const pct = Math.max(0, Math.min(100, Math.round(fraction * 100)));
     bar.classList.remove("indeterminate");
-    fill.style.width = `${Math.max(4, Math.min(100, Math.round(fraction * 100)))}%`;
+    fill.style.width = `${Math.max(3, pct)}%`;
+    pctEl.textContent = `${pct}%`;
   } else {
     bar.classList.add("indeterminate");
+    pctEl.textContent = "";
     const step = ((Date.now() / 40) % 70) + 15;
     fill.style.width = `${Math.round(step)}%`;
   }
@@ -115,20 +144,32 @@ function setActivity(active: boolean, label = "", fraction: number | null = null
   }
 }
 
-function appendToolRow(label: string) {
+function appendToolRow(label: string, subDetail = "") {
   clearEmptyState();
   finishActiveToolRow();
   const log = $("#chat-log");
   const div = document.createElement("div");
   div.className = "msg tool";
-  div.innerHTML = `<span class="tool-lbl">• ${escapeHtml(label)}…</span><span class="msg-tool-t"></span>`;
+  const subHtml = subDetail ? `<div class="tool-sub">${escapeHtml(subDetail)}</div>` : `<div class="tool-sub" style="display:none"></div>`;
+  div.innerHTML = `<div class="tool-top"><span class="tool-lbl">• ${escapeHtml(label)}…</span><span class="msg-tool-t"></span></div>${subHtml}`;
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
   activeToolRow = div;
   activeToolStartMs = Date.now();
 }
 
-function finishActiveToolRow(durationS?: number) {
+function updateActiveToolRow(detail: string) {
+  if (!activeToolRow || !detail) return;
+  const sub = activeToolRow.querySelector<HTMLElement>(".tool-sub");
+  if (sub) {
+    sub.textContent = detail;
+    sub.style.display = "block";
+  }
+  const log = $("#chat-log");
+  log.scrollTop = log.scrollHeight;
+}
+
+function finishActiveToolRow(durationS?: number, finalDetail?: string) {
   if (!activeToolRow) return;
   const elapsed = durationS != null ? durationS : Math.round((Date.now() - activeToolStartMs) / 100) / 10;
   activeToolRow.classList.add("done");
@@ -136,8 +177,15 @@ function finishActiveToolRow(durationS?: number) {
   if (lbl && lbl.textContent) {
     lbl.textContent = lbl.textContent.replace(/^•\s*/, "✓ ").replace(/…$/, "");
   }
+  if (finalDetail) {
+    const sub = activeToolRow.querySelector<HTMLElement>(".tool-sub");
+    if (sub) {
+      sub.textContent = finalDetail;
+      sub.style.display = "block";
+    }
+  }
   const tm = activeToolRow.querySelector(".msg-tool-t");
-  if (tm) tm.textContent = `${elapsed.toFixed(1)}s`;
+  if (tm) tm.textContent = elapsed >= 60 ? formatElapsed(elapsed * 1000) : `${elapsed.toFixed(1)}s`;
   activeToolRow = null;
 }
 
@@ -504,17 +552,34 @@ function connectPanelFeed() {
         break;
       }
       case "progress": {
-        if (msg.state === "done") {
+        const meta = LOCAL_ACTION_META[String(msg.kind || "")];
+        const title = msg.title || meta?.title || String(msg.kind || "Processando");
+        const detail = String(msg.label || "");
+        if (msg.state === "done" || msg.state === "error") {
+          finishActiveToolRow(undefined, detail || undefined);
           setActivity(false);
         } else {
-          const pct = Math.round((msg.fraction || 0) * 100);
-          setActivity(true, `${msg.kind} (${pct}%): ${msg.label || ""}`, Number(msg.fraction || 0));
+          const frac = Number(msg.fraction ?? 0);
+          const pct = Math.round(frac * 100);
+          setActivity(true, title, frac, detail);
+          if (!activeToolRow) appendToolRow(`${title} (local, sem crédito)`, detail);
+          else updateActiveToolRow(detail ? `${pct}% · ${detail}` : `${pct}%`);
         }
         break;
       }
       case "activity": {
-        if (msg.state === "done") setActivity(false);
-        else setActivity(true, msg.label || "Processando…", null);
+        if (msg.state === "done") {
+          setActivity(false);
+        } else {
+          const lbl = String(msg.label || "Processando…");
+          const parts = lbl.split(" · ");
+          if (parts.length > 1) {
+            setActivity(true, parts[0], null, parts.slice(1).join(" · "));
+          } else {
+            setActivity(true, lbl, null, "");
+          }
+          updateActiveToolRow(lbl);
+        }
         break;
       }
       case "artifact":
@@ -573,20 +638,25 @@ async function runLocalAction(action: string) {
   const root = jobRootFromProject(currentProject);
   if (!root) return appendMessage("meta", "Salve ou abra um projeto no Premiere primeiro.");
 
+  const meta = LOCAL_ACTION_META[action] || { title: action, start: `Executando ${action}…` };
   const needsXml = ["stereo", "clean_speech", "sfx", "flatten", "captions_srt", "qc"].includes(action);
   let xml_path: string | null = null;
   if (needsXml) {
     xml_path = backupXmlPath(currentProject, currentSequence);
     if (!xml_path) return appendMessage("meta", "Abra uma sequência ativa na timeline primeiro.");
+    setActivity(true, meta.title, 0.08, "Exportando XML da sequência ativa no Premiere…");
+    appendToolRow(`${meta.title} (local, sem crédito)`, "Exportando XML da sequência ativa no Premiere…");
     try {
       await bridge.exportActiveXml(xml_path);
     } catch (err: any) {
+      finishActiveToolRow();
+      setActivity(false);
       return appendMessage("meta", `Não exportei a sequência: ${err?.message || err}`);
     }
+  } else {
+    setActivity(true, meta.title, 0.02, meta.start);
+    appendToolRow(`${meta.title} (local, sem crédito)`, meta.start);
   }
-
-  setActivity(true, `Rodando ${action} (local)…`, null);
-  appendToolRow(`${action} (local, sem crédito)`);
   try {
     const r = await fetch(`${DAEMON_HTTP}/api/actions/${action}`, {
       method: "POST",
@@ -596,7 +666,16 @@ async function runLocalAction(action: string) {
     const data = await r.json();
     finishActiveToolRow();
     setActivity(false);
-    if (!r.ok) return appendMessage("meta", `Erro em ${action}: ${data.detail || JSON.stringify(data)}`);
+    if (!r.ok) return appendMessage("meta", `Erro em ${meta.title}: ${data.detail || JSON.stringify(data)}`);
+    if (action === "index") {
+      const errs = Array.isArray(data.errors) && data.errors.length ? `\n- Avisos/erros: ${data.errors.length}` : "";
+      const cachedTxt = data.cached ? ` (${data.cached} já estavam no cache)` : "";
+      const speechTxt = data.with_speech != null ? `\n- ${data.with_speech} com fala transcrita · ${data.broll_only ?? 0} b-rolls/sem fala` : "";
+      return appendMessage(
+        "assistant",
+        `**Análise concluída**\n- ${data.indexed ?? 0}/${data.total ?? 0} clipes indexados${cachedTxt}${speechTxt}${errs}`,
+      );
+    }
     if (action === "describe") {
       const warn = data.gpu_warning ? `\n**Aviso VRAM:** ${data.gpu_warning}` : "";
       const wake = data.wake_note ? ` (${data.wake_note})` : "";
@@ -606,13 +685,29 @@ async function runLocalAction(action: string) {
         `**Decupagem ${data.engine || "VLM"}**${wake}\n- ${data.clips_curated ?? 0} clipes avaliados\n- ${data.total_heroes ?? 0} hero shots (★4–5)\n- ${data.total_rejected ?? 0} trechos descartados${warn}`,
       );
     }
+    if (action === "sfx") {
+      return appendMessage(
+        "assistant",
+        `**SFX aplicados** na trilha \`${data.sfx_track || "nova"}\`\n- ${data.whooshes ?? 0} whoosh(es) + ${data.pops ?? 0} pop(s) alinhados pelo ataque real\n- Clique em **Importar** no card acima para abrir a nova sequência.`,
+      );
+    }
+    if (action === "captions_srt") {
+      return appendMessage(
+        "assistant",
+        `**Legenda SRT pronta** (${data.cues ?? 0} blocos)\n- Clique em **Aplicar** no card acima para importar na trilha de legenda.`,
+      );
+    }
     if (action !== "qc") {
-      appendMessage("assistant", `**${action}** concluído: ${JSON.stringify(data.summary || data.sequence || data.indexed || "ok")}`);
+      const seqName = data.sequence || data.xml?.sequence || "";
+      appendMessage(
+        "assistant",
+        `**${meta.title} concluído**${seqName ? ` — \`${seqName}\`` : ""}\n- Clique em **Importar** no card acima para abrir no Premiere.`,
+      );
     }
   } catch (err: any) {
     finishActiveToolRow();
     setActivity(false);
-    appendMessage("meta", `Erro de conexão em ${action}: ${err?.message || err}`);
+    appendMessage("meta", `Erro de conexão em ${meta.title}: ${err?.message || err}`);
   }
 }
 
@@ -671,7 +766,7 @@ async function sendChat(overrideText?: string) {
   const provider = ($("#provider-select") as HTMLSelectElement).value || selectedProvider;
   const model = ($("#model-select") as HTMLSelectElement).value || selectedModel;
   persistSelection(provider, model, true);
-  setActivity(true, `${provider}/${model} · iniciando…`, null);
+  setActivity(true, `${provider}/${model}`, null, "Enviando contexto e iniciando resposta…");
   try {
     await fetch(`${DAEMON_HTTP}/api/chat/send`, {
       method: "POST",

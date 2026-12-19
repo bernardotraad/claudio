@@ -171,165 +171,222 @@ def create_app() -> FastAPI:
             str(config.job_of(hub.state["project"])) if hub.state.get("project") else None
         )
 
-        if action == "index":
-            if not job_root:
-                raise HTTPException(400, "job_root obrigatório")
-            folder = payload.get("folder") or str(config.raw_folder_of(job_root))
-            store = JobStore(job_root)
-            loop = asyncio.get_running_loop()
+        ACTION_TITLES = {
+            "index": "Analisando brutos",
+            "describe": "Decupando na RTX 3060",
+            "qc": "QC antes de exportar",
+            "stereo": "Corrigindo estéreo",
+            "sfx": "Aplicando SFX nos cortes",
+            "flatten": "Desaninhando sequência",
+            "clean_speech": "Limpando falas e pausas",
+            "captions_srt": "Gerando legendas SRT",
+            "multicam_sync": "Sincronizando multicam",
+            "autocut": "Corte automático multicam",
+        }
+        act_title = ACTION_TITLES.get(action, action)
 
-            def _prog(stage: str, frac: float, label: str) -> None:
-                asyncio.run_coroutine_threadsafe(hub.emit_progress("index", frac, label), loop)
+        async def _step(frac: float, detail: str, state: str = "running") -> None:
+            await hub.emit_progress(action, frac, detail, state=state, title=act_title)
 
-            res = await asyncio.to_thread(
-                indexer.index_folder,
-                folder, store,
-                language=payload.get("language", "pt"),
-                vocabulary=payload.get("vocabulary"),
-                skip_stt=bool(payload.get("skip_stt", False)),
-                progress=_prog,
-            )
-            await hub.emit_progress("index", 1.0, f"{res['indexed']}/{res['total']} clipes", state="done")
-            return {"ok": True, **res}
+        try:
+            if action == "index":
+                if not job_root:
+                    raise HTTPException(400, "job_root obrigatório")
+                folder = payload.get("folder") or str(config.raw_folder_of(job_root))
+                store = JobStore(job_root)
+                loop = asyncio.get_running_loop()
+                await _step(0.01, f"Varrendo arquivos de mídia em {Path(folder).name}…")
 
-        if action == "describe":
-            if not job_root:
-                raise HTTPException(400, "job_root obrigatório")
-            store = JobStore(job_root)
-            loop = asyncio.get_running_loop()
+                def _prog(stage: str, frac: float, label: str) -> None:
+                    asyncio.run_coroutine_threadsafe(
+                        hub.emit_progress("index", frac, label, title=act_title), loop
+                    )
 
-            def _dprog(frac: float, label: str) -> None:
-                asyncio.run_coroutine_threadsafe(hub.emit_progress("describe", frac, label), loop)
+                res = await asyncio.to_thread(
+                    indexer.index_folder,
+                    folder, store,
+                    language=payload.get("language", "pt"),
+                    vocabulary=payload.get("vocabulary"),
+                    skip_stt=bool(payload.get("skip_stt", False)),
+                    progress=_prog,
+                )
+                await _step(1.0, f"{res['indexed']}/{res['total']} clipes indexados", state="done")
+                return {"ok": True, **res}
 
-            res = await asyncio.to_thread(
-                describe.describe_job,
-                store,
-                model=payload.get("model"),
-                wake=bool(payload.get("wake", True)),
-                force=bool(payload.get("force", False)),
-                progress=_dprog,
-            )
-            await hub.emit_progress("describe", 1.0, f"{res.get('clips_curated', 0)} clipes decupados", state="done")
-            return res
+            if action == "describe":
+                if not job_root:
+                    raise HTTPException(400, "job_root obrigatório")
+                store = JobStore(job_root)
+                loop = asyncio.get_running_loop()
+                await _step(0.02, "Verificando desktop RTX 3060 / Wake-on-LAN…")
 
-        if action == "qc":
-            xml = await _ensure_xml(payload.get("xml_path"))
-            ir = read_fcp7(xml)
-            rep = qc.qc_timeline(ir, platform=payload.get("platform"))
-            ew = [w.model_dump() for w in editorial_warnings(ir)]
-            rep["editorial_warnings"] = ew
-            lines = [
-                f"**QC — {rep['timeline']}** (`{rep['size']}` · `{rep['fps']}` · {rep['duration_s']}s)",
-                f"- **{rep['summary']['erros']} erro(s)** · **{rep['summary']['avisos']} aviso(s)** · **{len(ew)} dica(s) de edição**",
-            ]
-            for it in rep.get("issues", []):
-                tag = "ERRO" if it.get("severity") == "erro" else "aviso"
-                lines.append(f"- `{it.get('tc', '')}` **{tag}** — {it.get('issue')}: {it.get('detail')}")
-            for w in ew:
-                lines.append(f"- `{w.get('track', 'V1')}` *edição* — {w.get('message')}")
-            report_txt = "\n".join(lines)
-            if hub.state.get("project"):
-                chat.load_for_project(str(hub.state["project"]))
-            chat._record_event({"kind": "assistant", "text": report_txt})
-            await hub.broadcast_panel({"type": "chat_assistant", "text": report_txt})
-            return {"ok": True, **rep}
+                def _dprog(frac: float, label: str) -> None:
+                    asyncio.run_coroutine_threadsafe(
+                        hub.emit_progress("describe", frac, label, title=act_title), loop
+                    )
 
-        if action == "stereo":
-            xml = await _ensure_xml(payload.get("xml_path"))
-            ir = read_fcp7(xml)
-            new_ir, rep = stereo.apply_stereo_fix(ir, normalize=bool(payload.get("normalize", False)))
-            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (estéreo)")
-            exp = write_fcp7(new_ir, out)
-            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
-            return {"ok": True, **rep, "xml": exp, "artifact": art}
+                res = await asyncio.to_thread(
+                    describe.describe_job,
+                    store,
+                    model=payload.get("model"),
+                    wake=bool(payload.get("wake", True)),
+                    force=bool(payload.get("force", False)),
+                    progress=_dprog,
+                )
+                await _step(1.0, f"{res.get('clips_curated', 0)} clipes decupados", state="done")
+                return res
 
-        if action == "sfx":
-            xml = await _ensure_xml(payload.get("xml_path"))
-            ir = read_fcp7(xml)
-            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (com SFX)")
-            words = captions_render.timeline_words(ir, JobStore(job_root)) if job_root else None
-            new_ir, rep = sfx.apply_sfx(ir, words=words, dest_dir=out.parent / "claudio_sfx")
-            exp = write_fcp7(new_ir, out)
-            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
-            return {"ok": True, **rep, "xml": exp, "artifact": art}
-
-        if action == "flatten":
-            xml = await _ensure_xml(payload.get("xml_path"))
-            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (sem aninhadas)")
-            res = flatten_fcp7(xml, out)
-            art = await hub.emit_artifact({"kind": "sequence_xml", "label": res["sequence"], "path": res["nle_path"]})
-            return {"ok": True, **res, "artifact": art}
-
-        if action == "clean_speech":
-            xml = await _ensure_xml(payload.get("xml_path"))
-            if not job_root:
-                raise HTTPException(400, "job_root obrigatório")
-            ir = read_fcp7(xml)
-            store = JobStore(job_root)
-            F = ir.fps_float
-            spans = []
-            for c in sorted((x for x in ir.audio_clips() if x.track_index == 1 and x.enabled), key=lambda x: x.tl_in_f):
-                rec = store.get_clip_by_path(c.path)
-                if not rec:
-                    continue
-                tl_s = c.tl_in_f / F
-                ws = [
-                    {"w": w["w"], "s": tl_s + (w["s"] - c.src_in_s), "e": tl_s + (w["e"] - c.src_in_s)}
-                    for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_out_s)
+            if action == "qc":
+                await _step(0.15, "Exportando XML da sequência ativa no Premiere…")
+                xml = await _ensure_xml(payload.get("xml_path"))
+                await _step(0.45, "Lendo clipes, trilhas e transições da timeline…")
+                ir = read_fcp7(xml)
+                await _step(0.70, "Checando buracos, áudio, voz abafada e gramática de corte…")
+                rep = await asyncio.to_thread(qc.qc_timeline, ir, platform=payload.get("platform"))
+                ew = [w.model_dump() for w in editorial_warnings(ir)]
+                rep["editorial_warnings"] = ew
+                lines = [
+                    f"**QC — {rep['timeline']}** (`{rep['size']}` · `{rep['fps']}` · {rep['duration_s']}s)",
+                    f"- **{rep['summary']['erros']} erro(s)** · **{rep['summary']['avisos']} aviso(s)** · **{len(ew)} dica(s) de edição**",
                 ]
-                if ws:
-                    spans.append({"a": tl_s, "b": c.tl_out_f / F, "words": ws, "path": c.path, "off": c.src_in_s - tl_s})
-            new_ir, rep = cleanup.apply_clean_speech(ir, spans, pace=payload.get("pace", "apertado"), zoom=bool(payload.get("zoom", False)))
-            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (limpo)")
-            exp = write_fcp7(new_ir, out)
-            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
-            return {"ok": True, **rep, "xml": exp, "artifact": art}
+                for it in rep.get("issues", []):
+                    tag = "ERRO" if it.get("severity") == "erro" else "aviso"
+                    lines.append(f"- `{it.get('tc', '')}` **{tag}** — {it.get('issue')}: {it.get('detail')}")
+                for w in ew:
+                    lines.append(f"- `{w.get('track', 'V1')}` *edição* — {w.get('message')}")
+                report_txt = "\n".join(lines)
+                if hub.state.get("project"):
+                    chat.load_for_project(str(hub.state["project"]))
+                chat._record_event({"kind": "assistant", "text": report_txt})
+                await hub.broadcast_panel({"type": "chat_assistant", "text": report_txt})
+                await _step(1.0, f"{rep['summary']['erros']} erro(s) · {rep['summary']['avisos']} aviso(s)", state="done")
+                return {"ok": True, **rep}
 
-        if action == "captions_srt":
-            xml = await _ensure_xml(payload.get("xml_path"))
-            if not job_root:
-                raise HTTPException(400, "job_root obrigatório")
-            ir = read_fcp7(xml)
-            store = JobStore(job_root)
-            out_srt = config.profile_folder("legendas", job_root) / f"{ir.name}.srt"
-            res = captions_render.make_srt_from_ir(ir, store, out_srt, style=payload.get("style", "social"))
-            art = await hub.emit_artifact({"kind": "srt", "label": out_srt.name, "path": res["srt"]})
-            return {"ok": True, **res, "artifact": art}
+            if action == "stereo":
+                await _step(0.15, "Exportando XML da sequência ativa…")
+                xml = await _ensure_xml(payload.get("xml_path"))
+                await _step(0.45, "Medindo canais L/R e correlação de fase de cada clipe…")
+                ir = read_fcp7(xml)
+                new_ir, rep = await asyncio.to_thread(stereo.apply_stereo_fix, ir, normalize=bool(payload.get("normalize", False)))
+                await _step(0.85, "Gravando nova sequência com áudio estéreo corrigido…")
+                out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (estéreo)")
+                exp = write_fcp7(new_ir, out)
+                art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+                await _step(1.0, "Sequência estéreo pronta", state="done")
+                return {"ok": True, **rep, "xml": exp, "artifact": art}
 
-        if action == "multicam_sync":
-            cams = payload.get("cameras") or {}
-            ir, rep = await asyncio.to_thread(
-                multicam.sync_cameras_to_ir,
-                cams,
-                external_audio=payload.get("external_audio"),
-                proxies=payload.get("proxies"),
-                labels=payload.get("labels"),
-            )
-            out = payload.get("out_xml") or str(config.profile_folder("projeto", job_root or ".") / "claudio_sync.xml")
-            exp = write_fcp7(ir, out)
-            art = await hub.emit_artifact({"kind": "sequence_xml", "label": ir.name, "path": exp["nle_path"]})
-            return {"ok": True, **rep, "xml": exp, "artifact": art}
+            if action == "sfx":
+                await _step(0.15, "Exportando XML da sequência ativa…")
+                xml = await _ensure_xml(payload.get("xml_path"))
+                await _step(0.45, "Detectando entradas de b-roll e ataques reais de SFX…")
+                ir = read_fcp7(xml)
+                out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (com SFX)")
+                words = captions_render.timeline_words(ir, JobStore(job_root)) if job_root else None
+                new_ir, rep = await asyncio.to_thread(sfx.apply_sfx, ir, words=words, dest_dir=out.parent / "claudio_sfx")
+                await _step(0.85, "Gravando nova sequência com trilha de SFX alinhada…")
+                exp = write_fcp7(new_ir, out)
+                art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+                await _step(1.0, f"{rep.get('placed', 0)} SFX posicionados", state="done")
+                return {"ok": True, **rep, "xml": exp, "artifact": art}
 
-        if action == "autocut":
-            xml = payload.get("xml_path")
-            cameras = payload.get("cameras") or {}
-            mics = payload.get("mics") or {}
-            if not xml or not cameras or not mics:
-                raise HTTPException(400, "xml_path, cameras e mics obrigatórios")
-            ir = read_fcp7(xml)
-            new_ir, rep = await asyncio.to_thread(
-                autocut.apply_autocut,
-                ir,
-                cameras,
-                mics,
-                min_hold=float(payload.get("min_hold", 2.0)),
-                max_hold=float(payload.get("max_hold", 12.0)),
-                margin_db=float(payload.get("margin_db", 6.0)),
-            )
-            out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (corte automático)")
-            exp = write_fcp7(new_ir, out)
-            art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
-            return {"ok": True, **rep, "xml": exp, "artifact": art}
+            if action == "flatten":
+                await _step(0.20, "Exportando XML da sequência ativa…")
+                xml = await _ensure_xml(payload.get("xml_path"))
+                await _step(0.60, "Desaninhando nested sequences preservando efeitos e velocidade…")
+                out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (sem aninhadas)")
+                res = await asyncio.to_thread(flatten_fcp7, xml, out)
+                art = await hub.emit_artifact({"kind": "sequence_xml", "label": res["sequence"], "path": res["nle_path"]})
+                await _step(1.0, "Sequência desaninhada pronta", state="done")
+                return {"ok": True, **res, "artifact": art}
+
+            if action == "clean_speech":
+                await _step(0.15, "Exportando XML da sequência ativa…")
+                xml = await _ensure_xml(payload.get("xml_path"))
+                if not job_root:
+                    raise HTTPException(400, "job_root obrigatório")
+                await _step(0.40, "Mapeando transcrição, pausas e retakes em A1…")
+                ir = read_fcp7(xml)
+                store = JobStore(job_root)
+                F = ir.fps_float
+                spans = []
+                for c in sorted((x for x in ir.audio_clips() if x.track_index == 1 and x.enabled), key=lambda x: x.tl_in_f):
+                    rec = store.get_clip_by_path(c.path)
+                    if not rec:
+                        continue
+                    tl_s = c.tl_in_f / F
+                    ws = [
+                        {"w": w["w"], "s": tl_s + (w["s"] - c.src_in_s), "e": tl_s + (w["e"] - c.src_in_s)}
+                        for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_out_s)
+                    ]
+                    if ws:
+                        spans.append({"a": tl_s, "b": c.tl_out_f / F, "words": ws, "path": c.path, "off": c.src_in_s - tl_s})
+                await _step(0.75, "Aplicando cortes de pausa, crossfades e marcadores…")
+                new_ir, rep = await asyncio.to_thread(
+                    cleanup.apply_clean_speech, ir, spans, pace=payload.get("pace", "apertado"), zoom=bool(payload.get("zoom", False))
+                )
+                out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (limpo)")
+                exp = write_fcp7(new_ir, out)
+                art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+                await _step(1.0, "Falas limpas com sucesso", state="done")
+                return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+            if action == "captions_srt":
+                await _step(0.15, "Exportando XML da sequência ativa…")
+                xml = await _ensure_xml(payload.get("xml_path"))
+                if not job_root:
+                    raise HTTPException(400, "job_root obrigatório")
+                await _step(0.55, "Alinhando palavras da timeline em blocos de legenda…")
+                ir = read_fcp7(xml)
+                store = JobStore(job_root)
+                out_srt = config.profile_folder("legendas", job_root) / f"{ir.name}.srt"
+                res = await asyncio.to_thread(captions_render.make_srt_from_ir, ir, store, out_srt, style=payload.get("style", "social"))
+                art = await hub.emit_artifact({"kind": "srt", "label": out_srt.name, "path": res["srt"]})
+                await _step(1.0, f"SRT pronto ({res.get('cues', 0)} blocos)", state="done")
+                return {"ok": True, **res, "artifact": art}
+
+            if action == "multicam_sync":
+                cams = payload.get("cameras") or {}
+                await _step(0.20, f"Sincronizando {len(cams)} câmera(s) por croma, ataques e drift…")
+                ir, rep = await asyncio.to_thread(
+                    multicam.sync_cameras_to_ir,
+                    cams,
+                    external_audio=payload.get("external_audio"),
+                    proxies=payload.get("proxies"),
+                    labels=payload.get("labels"),
+                )
+                await _step(0.85, "Gravando XML multicam sincronizado…")
+                out = payload.get("out_xml") or str(config.profile_folder("projeto", job_root or ".") / "claudio_sync.xml")
+                exp = write_fcp7(ir, out)
+                art = await hub.emit_artifact({"kind": "sequence_xml", "label": ir.name, "path": exp["nle_path"]})
+                await _step(1.0, "Multicam sincronizado", state="done")
+                return {"ok": True, **rep, "xml": exp, "artifact": art}
+
+            if action == "autocut":
+                xml = payload.get("xml_path")
+                cameras = payload.get("cameras") or {}
+                mics = payload.get("mics") or {}
+                if not xml or not cameras or not mics:
+                    raise HTTPException(400, "xml_path, cameras e mics obrigatórios")
+                await _step(0.30, "Analisando microfone ativo por trecho…")
+                ir = read_fcp7(xml)
+                new_ir, rep = await asyncio.to_thread(
+                    autocut.apply_autocut,
+                    ir,
+                    cameras,
+                    mics,
+                    min_hold=float(payload.get("min_hold", 2.0)),
+                    max_hold=float(payload.get("max_hold", 12.0)),
+                    margin_db=float(payload.get("margin_db", 6.0)),
+                )
+                await _step(0.85, "Gravando sequência com corte automático…")
+                out = Path(config.local_path(xml)).with_stem(Path(xml).stem + " (corte automático)")
+                exp = write_fcp7(new_ir, out)
+                art = await hub.emit_artifact({"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]})
+                await _step(1.0, "Corte automático pronto", state="done")
+                return {"ok": True, **rep, "xml": exp, "artifact": art}
+        except Exception as exc:
+            await _step(0.0, f"Erro: {exc}", state="error")
+            raise
 
         if action == "open_in_source":
             res = await hub.call_premiere("openInSource", payload)

@@ -222,24 +222,60 @@ def index_folder(
     progress: Callable[[str, float, str], None] = lambda *_: None,
 ) -> dict[str, Any]:
     """Index every media clip in `folder` using the unified SQLite job tracker."""
+    STAGE_PT = {
+        "probe": "lendo metadados e proxy",
+        "audio": "analisando áudio e picos",
+        "picture": "analisando foco, estabilidade e cortes",
+        "speech": "transcrevendo fala (Scribe / Whisper)",
+        "done": "salvo no índice",
+    }
     files = list_media_files(folder)
+    total = len(files)
     job_id = f"idx-{uuid.uuid4().hex[:8]}"
-    store.upsert_job(job_id, "index", "running", 0.0, "starting", f"0/{len(files)} clipes", {"folder": str(folder)})
+    store.upsert_job(job_id, "index", "running", 0.0, "starting", f"0/{total} clipes", {"folder": str(folder)})
+    progress("index", 0.0, f"Encontrados {total} arquivo(s) em {os.path.basename(str(folder)) or str(folder)}")
     done = 0
+    cached = 0
+    with_speech = 0
     errors: list[str] = []
     try:
         for i, f in enumerate(files):
             nm = os.path.basename(f)
-            frac = i / max(len(files), 1)
-            store.upsert_job(job_id, "index", "running", frac, nm, f"{i}/{len(files)} · {nm}")
-            progress("index", frac, nm)
+            base_frac = i / max(total, 1)
+            prefix = f"{i + 1}/{total} · {nm}"
+            store.upsert_job(job_id, "index", "running", base_frac, nm, prefix)
+            progress("index", base_frac, f"{prefix} — iniciando")
+
+            def _sub(stage: str, sfrac: float, _i: int = i, _pref: str = prefix) -> None:
+                desc = STAGE_PT.get(stage, stage)
+                overall = (_i + min(0.99, max(0.0, sfrac))) / max(total, 1)
+                progress("index", overall, f"{_pref} — {desc}")
+
             try:
-                index_clip(f, store, language=language, vocabulary=vocabulary, force=force, skip_stt=skip_stt)
+                existed = (not force) and bool((store.get_clip(content_id(config.local_path(str(f)))) or {}).get("indexed_at"))
+                rec = index_clip(
+                    f, store, language=language, vocabulary=vocabulary,
+                    force=force, skip_stt=skip_stt, progress=_sub,
+                )
+                if existed:
+                    cached += 1
+                    progress("index", (i + 1) / max(total, 1), f"{prefix} — já indexado (cache)")
+                if rec.get("speech") and (rec["speech"].get("n_words") or 0) > 0:
+                    with_speech += 1
                 done += 1
             except Exception as e:
                 errors.append(f"{nm}: {e}")
-        result = {"indexed": done, "total": len(files), "errors": errors, "db": str(store.db_path)}
-        store.upsert_job(job_id, "index", "done", 1.0, "done", f"{done}/{len(files)} clipes", result=result)
+        result = {
+            "indexed": done,
+            "total": total,
+            "newly_indexed": done - cached,
+            "cached": cached,
+            "with_speech": with_speech,
+            "broll_only": max(0, done - with_speech),
+            "errors": errors,
+            "db": str(store.db_path),
+        }
+        store.upsert_job(job_id, "index", "done", 1.0, "done", f"{done}/{total} clipes", result=result)
         return result
     except Exception as e:
         store.upsert_job(job_id, "index", "error", done / max(len(files), 1), "error", str(e), error=str(e))
