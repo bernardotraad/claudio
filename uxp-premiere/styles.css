@@ -1,6 +1,9 @@
-/* Cláudio v2 — Adobe Premiere Pro 2027 Spectrum Dark UXP stylesheet
- * Uses flat <div role="button"> controls to avoid UXP's oversized native gray <button> pills.
- * Color discipline: 3 neutral surfaces + 1 Premiere Spectrum blue accent; green/amber strictly for live status.
+/* Cláudio v2 — Adobe Premiere Pro 25.6+ / 2027 Spectrum Dark UXP stylesheet.
+ * UXP layout rules respected strictly:
+ *   1. ZERO CSS `gap` (UXP Yoga engine ignores flex gap) -> explicit margins everywhere.
+ *   2. ZERO `inset` / `position: absolute` overlays on bars -> normal flow layout.
+ *   3. `display: block` on all scroll containers -> avoids UXP flex-shrink squashing.
+ *   4. Flat <div role="button"> controls -> avoids UXP's oversized gray native <button> pills.
  */
 :root {
   --bg: #1b1b1b;
@@ -42,30 +45,32 @@ html, body {
   flex: none;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 7px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  padding: 8px 10px;
+  display: block;
 }
 .slate-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
   min-width: 0;
 }
 .slate-proj-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
   min-width: 0;
   flex: 1;
+  margin-right: 10px;
 }
 .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex: none;
+  margin-right: 7px;
+}
+.dot-right {
+  margin-right: 0;
+  margin-left: 8px;
 }
 .dot.on { background: var(--ok); }
 .dot.warn { background: var(--warn); }
@@ -82,7 +87,8 @@ html, body {
   white-space: nowrap;
 }
 .slate-sub {
-  padding-left: 13px;
+  margin-top: 4px;
+  padding-left: 14px;
 }
 .seq {
   font-size: 11px;
@@ -91,6 +97,7 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  margin-right: 10px;
 }
 .tc {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
@@ -102,8 +109,7 @@ html, body {
 .gpu-tag {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 1px 6px;
+  padding: 2px 7px;
   background: var(--elev);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -111,6 +117,9 @@ html, body {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   color: var(--muted);
   flex: none;
+}
+.gpu-tag .dot {
+  margin-right: 6px;
 }
 
 /* ── Tabs ── */
@@ -120,11 +129,11 @@ html, body {
   align-items: stretch;
   background: #1f1f1f;
   border-bottom: 1px solid var(--border);
-  padding: 0 6px;
-  gap: 2px;
+  padding: 0 8px;
 }
 .tab {
-  padding: 7px 10px;
+  padding: 8px 10px;
+  margin-right: 4px;
   font-size: 11px;
   font-weight: 500;
   color: var(--muted);
@@ -140,26 +149,27 @@ html, body {
 }
 .tab-right {
   margin-left: auto;
+  margin-right: 0;
 }
 
-/* ── Live Activity & Progress Banner (UXP-safe normal flow, no position:absolute/inset) ── */
+/* ── Live Activity & Progress Banner (UXP-safe normal flow) ── */
 .progress {
   flex: none;
   display: block;
-  padding: 7px 10px 6px 10px;
+  padding: 8px 10px 7px 10px;
   background: #16212e;
   border-bottom: 1px solid #284b6e;
 }
 .progress-head {
   display: flex;
   align-items: center;
-  gap: 6px;
 }
 .progress-title {
   flex: 1;
   font-size: 11px;
   font-weight: 600;
   color: #f0f6fc;
+  margin-right: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -168,19 +178,21 @@ html, body {
   flex: none;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-variant-numeric: tabular-nums;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: #7cc0ff;
+  margin-right: 10px;
 }
 .progress-elapsed {
   flex: none;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-variant-numeric: tabular-nums;
   font-size: 10px;
-  color: var(--muted);
+  color: #9cb2c9;
 }
 .progress-detail {
-  margin-top: 3px;
+  margin-top: 4px;
+  padding-left: 14px;
   font-size: 11px;
   color: #b5cbe2;
   overflow: hidden;
@@ -188,7 +200,7 @@ html, body {
   white-space: nowrap;
 }
 .progress-track {
-  margin-top: 5px;
+  margin-top: 6px;
   height: 3px;
   width: 100%;
   background: #0d1520;
@@ -199,11 +211,6 @@ html, body {
   height: 100%;
   width: 0%;
   background: var(--accent);
-}
-.btn.danger {
-  background: #442222;
-  border-color: var(--err);
-  color: #f4b6b4;
 }
 
 /* ── Views ── */
@@ -223,7 +230,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 5px 10px;
+  padding: 5px 11px;
   border-radius: var(--radius);
   font-size: 11px;
   font-weight: 600;
@@ -251,6 +258,11 @@ html, body {
   color: var(--text);
   border-color: var(--border-strong);
   background: var(--elev);
+}
+.btn.danger {
+  background: #442222;
+  border-color: var(--err);
+  color: #f4b6b4;
 }
 .btn.disabled {
   opacity: 0.5;
@@ -281,8 +293,6 @@ html, body {
 }
 
 /* ── Chat Tab ── */
-/* IMPORTANT: Adobe UXP shrinks children inside flex-column scroll containers when content overflows!
- * Using display: block on scroll containers + margin-bottom prevents messages from ever squashing/overlapping. */
 .chat-log {
   flex: 1;
   min-height: 0;
@@ -293,7 +303,7 @@ html, body {
 }
 .empty-state {
   margin: 16px 0;
-  padding: 18px 12px;
+  padding: 16px 12px;
   border: 1px dashed var(--border);
   border-radius: var(--radius);
   background: var(--surface);
@@ -301,7 +311,7 @@ html, body {
 .empty-title {
   font-size: 13px;
   font-weight: 600;
-  margin-bottom: 4px;
+  margin-bottom: 5px;
 }
 .empty-desc {
   font-size: 11px;
@@ -352,13 +362,13 @@ html, body {
 .msg.assistant .md-bullet {
   color: var(--muted);
   margin-left: -12px;
-  margin-right: 5px;
+  margin-right: 6px;
 }
 .msg.assistant .md-num {
   color: var(--accent);
   font-weight: 600;
   margin-left: -14px;
-  margin-right: 4px;
+  margin-right: 5px;
 }
 .msg.assistant em {
   font-style: italic;
@@ -376,8 +386,8 @@ html, body {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 11px;
   color: var(--muted);
-  padding: 5px 8px;
-  margin-bottom: 5px;
+  padding: 6px 9px;
+  margin-bottom: 6px;
   background: #1f1f1f;
   border-left: 2px solid var(--accent);
   border-radius: 2px;
@@ -391,16 +401,16 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
 }
 .tool-lbl {
   flex: 1;
+  margin-right: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tool-sub {
-  margin-top: 3px;
+  margin-top: 4px;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   font-size: 11px;
   color: #a8c2dc;
@@ -438,21 +448,30 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
   margin-bottom: 8px;
   padding: 8px 10px;
   background: #1b2820;
   border: 1px solid #2e593d;
   border-radius: var(--radius);
 }
-.artifact-info { min-width: 0; flex: 1; }
-.artifact-top { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
+.artifact-info {
+  min-width: 0;
+  flex: 1;
+  margin-right: 10px;
+}
+.artifact-top {
+  display: flex;
+  align-items: center;
+  margin-bottom: 3px;
+}
 .artifact-kind {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 10px;
   text-transform: uppercase;
   color: var(--ok);
   font-weight: 700;
+  margin-right: 7px;
+  flex: none;
 }
 .artifact-label {
   font-weight: 600;
@@ -470,7 +489,7 @@ html, body {
   white-space: nowrap;
 }
 .btn-apply {
-  padding: 5px 10px;
+  padding: 5px 11px;
   border-radius: var(--radius);
   background: var(--ok);
   color: #0b1910;
@@ -482,7 +501,7 @@ html, body {
 }
 .btn-apply.done { background: #26402f; color: #9dd4ad; pointer-events: none; }
 
-/* ── Fluxo Tab (2-column flat NLE action grid) ── */
+/* ── Fluxo Tab (uniform 2-column UXP-safe rows, identical tile widths & heights) ── */
 .flow-scroll {
   flex: 1;
   min-height: 0;
@@ -492,16 +511,14 @@ html, body {
   display: block;
 }
 .flow-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 12px;
+  display: block;
+  margin-bottom: 16px;
 }
 .flow-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  margin-bottom: 7px;
 }
 .flow-title {
   font-size: 10px;
@@ -513,14 +530,17 @@ html, body {
   font-size: 10px;
   color: #707070;
 }
-.flow-grid {
+.flow-row {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  align-items: stretch;
+  margin-bottom: 7px;
 }
 .tile {
-  width: calc(50% - 3px);
-  padding: 8px 9px;
+  flex: 1;
+  min-width: 0;
+  min-height: 62px;
+  margin-right: 7px;
+  padding: 9px 10px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -528,10 +548,13 @@ html, body {
   user-select: none;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  justify-content: flex-start;
+}
+.tile-last {
+  margin-right: 0;
 }
 .tile-wide {
-  width: 100%;
+  min-height: 54px;
 }
 .tile:hover {
   background: var(--elev);
@@ -541,17 +564,20 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  margin-bottom: 4px;
 }
 .tile-name {
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tile-sub {
   font-size: 10px;
   color: var(--muted);
-  line-height: 1.35;
+  line-height: 1.38;
 }
 
 /* ── Buscar Tab ── */
@@ -560,17 +586,17 @@ html, body {
   display: flex;
   flex-direction: column;
   padding: 10px;
-  gap: 8px;
   min-height: 0;
 }
 .seg-row {
   display: flex;
-  gap: 4px;
+  margin-bottom: 9px;
 }
 .seg {
   flex: 1;
   text-align: center;
-  padding: 4px 6px;
+  padding: 5px 6px;
+  margin-right: 5px;
   font-size: 11px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -578,6 +604,9 @@ html, body {
   color: var(--muted);
   cursor: pointer;
   user-select: none;
+}
+.seg:last-child {
+  margin-right: 0;
 }
 .seg.active {
   background: var(--elev);
@@ -587,10 +616,13 @@ html, body {
 }
 .search-form {
   display: flex;
-  gap: 6px;
   align-items: center;
+  margin-bottom: 10px;
 }
-.search-form .field { flex: 1; }
+.search-form .field {
+  flex: 1;
+  margin-right: 7px;
+}
 .search-results {
   flex: 1;
   min-height: 0;
@@ -599,15 +631,13 @@ html, body {
   display: block;
 }
 .hit-row {
-  padding: 7px 9px;
-  margin-bottom: 5px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: block;
 }
 .hit-row:hover {
   background: var(--elev);
@@ -617,11 +647,12 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  margin-bottom: 3px;
 }
 .hit-clip {
   font-weight: 600;
   font-size: 11px;
+  margin-right: 8px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -636,56 +667,68 @@ html, body {
 .hit-text {
   font-size: 11px;
   color: var(--muted);
+  line-height: 1.4;
 }
 
 /* ── Provedores Tab ── */
 .prov-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  display: block;
 }
 .prov-card {
-  padding: 8px 10px;
+  padding: 9px 10px;
+  margin-bottom: 7px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  display: block;
 }
 .prov-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  margin-bottom: 4px;
 }
-.prov-name { font-weight: 600; font-size: 12px; }
-.prov-mode { font-size: 11px; color: var(--muted); }
+.prov-name {
+  font-weight: 600;
+  font-size: 12px;
+  margin-right: 8px;
+}
+.prov-mode {
+  font-size: 11px;
+  color: var(--muted);
+}
 .prov-cmd {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 10px;
   color: #a8c7e8;
   background: var(--input);
-  padding: 4px 6px;
+  padding: 5px 7px;
   border-radius: 2px;
-  margin-top: 3px;
+  margin-top: 5px;
   user-select: text;
 }
 .keys-form {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  display: block;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 9px 10px;
+  padding: 10px;
 }
-.klabel { font-size: 10px; color: var(--muted); }
+.klabel {
+  display: block;
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 8px;
+  margin-bottom: 4px;
+}
+.klabel:first-child {
+  margin-top: 0;
+}
 .keys-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 4px;
+  margin-top: 10px;
 }
 
 /* ── Fixed Bottom Composer ── */
@@ -693,29 +736,35 @@ html, body {
   flex: none;
   background: var(--surface);
   border-top: 1px solid var(--border);
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  padding: 9px 10px;
+  display: block;
 }
 .composer-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  margin-bottom: 7px;
 }
 .pickers {
   display: flex;
   align-items: center;
-  gap: 5px;
   flex: 1;
   min-width: 0;
+  margin-right: 7px;
 }
-.pickers .select { flex: 1; min-width: 0; }
+.pickers .select {
+  flex: 1;
+  min-width: 0;
+  margin-right: 6px;
+}
+.pickers .select:last-child {
+  margin-right: 0;
+}
 .composer-input {
   display: block;
   width: 100%;
   min-height: 44px;
+  margin-bottom: 7px;
   background: var(--input);
   color: var(--text);
   border: 1px solid var(--border);
@@ -732,7 +781,6 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
 }
 .shortcut-hint {
   font-size: 10px;
@@ -742,5 +790,10 @@ html, body {
 .composer-btns {
   display: flex;
   align-items: center;
-  gap: 6px;
+}
+.composer-btns .btn {
+  margin-left: 7px;
+}
+.composer-btns .btn:first-child {
+  margin-left: 0;
 }

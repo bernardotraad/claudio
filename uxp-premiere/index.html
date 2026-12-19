@@ -56,7 +56,7 @@
     </div>
   </main>
 
-  <!-- TAB 2: FLUXO (3-stage v2 workflow, flat 2-column NLE tiles) -->
+  <!-- TAB 2: FLUXO (3-stage v2 workflow, uniform 2-column UXP-safe rows) -->
   <section id="view-flow" class="view">
     <div class="flow-scroll">
       <div class="flow-section">
@@ -64,20 +64,22 @@
           <span class="flow-title">1 · PREPARAR</span>
           <span class="flow-hint">ponto verde = local, sem crédito</span>
         </div>
-        <div class="flow-grid">
+        <div class="flow-row">
           <div class="tile" data-local="index" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">Analisar brutos</span><span class="dot on"></span></div>
+            <div class="tile-top"><span class="tile-name">Analisar brutos</span><span class="dot on dot-right"></span></div>
             <div class="tile-sub">Indexa áudio, fala e quadros no job.db</div>
           </div>
-          <div class="tile" data-local="describe" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">Decupar 3060</span><span class="dot on"></span></div>
+          <div class="tile tile-last" data-local="describe" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">Decupar 3060</span><span class="dot on dot-right"></span></div>
             <div class="tile-sub">Grade 2×2 no gemma4:12b (WoL)</div>
           </div>
+        </div>
+        <div class="flow-row">
           <div class="tile" data-local="stereo" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">Estéreo</span><span class="dot on"></span></div>
+            <div class="tile-top"><span class="tile-name">Estéreo</span><span class="dot on dot-right"></span></div>
             <div class="tile-sub">Corrige lapela de 1 lado (dual mono)</div>
           </div>
-          <div class="tile" data-prompt="multicam" role="button" tabindex="0">
+          <div class="tile tile-last" data-prompt="multicam" role="button" tabindex="0">
             <div class="tile-top"><span class="tile-name">Sync Multicam</span></div>
             <div class="tile-sub">Croma + ataques + drift + labels</div>
           </div>
@@ -89,24 +91,28 @@
           <span class="flow-title">2 · MONTAR</span>
           <span class="flow-hint">selects → escaleta → rough cut</span>
         </div>
-        <div class="flow-grid">
-          <div class="tile tile-wide" data-prompt="recipe" role="button" tabindex="0">
+        <div class="flow-row">
+          <div class="tile tile-wide tile-last" data-prompt="recipe" role="button" tabindex="0">
             <div class="tile-top"><span class="tile-name">Montar com receita (3 etapas)</span></div>
             <div class="tile-sub">Selects limpos → Escaleta aprovada → Rough Cut com J/L-cut e alternativas</div>
           </div>
+        </div>
+        <div class="flow-row">
           <div class="tile" data-local="clean_speech" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">Limpar falas</span><span class="dot on"></span></div>
+            <div class="tile-top"><span class="tile-name">Limpar falas</span><span class="dot on dot-right"></span></div>
             <div class="tile-sub">Pausas, retakes e crossfades</div>
           </div>
-          <div class="tile" data-local="sfx" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">SFX nos cortes</span><span class="dot on"></span></div>
-            <div class="tile-sub">Whooshes e acentos em trilha nova</div>
+          <div class="tile tile-last" data-local="sfx" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">SFX nos cortes</span><span class="dot on dot-right"></span></div>
+            <div class="tile-sub">Whooshes e acentos pelo ataque real</div>
           </div>
+        </div>
+        <div class="flow-row">
           <div class="tile" data-local="flatten" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">Desaninhar</span><span class="dot on"></span></div>
+            <div class="tile-top"><span class="tile-name">Desaninhar</span><span class="dot on dot-right"></span></div>
             <div class="tile-sub">Troca nested sequences pelos clipes</div>
           </div>
-          <div class="tile" data-prompt="trilha" role="button" tabindex="0">
+          <div class="tile tile-last" data-prompt="trilha" role="button" tabindex="0">
             <div class="tile-top"><span class="tile-name">Trilha e ducking</span></div>
             <div class="tile-sub">Batida + keyframes sob a fala</div>
           </div>
@@ -117,18 +123,20 @@
         <div class="flow-head">
           <span class="flow-title">3 · LEGENDAR E ENTREGAR</span>
         </div>
-        <div class="flow-grid">
+        <div class="flow-row">
           <div class="tile" data-local="captions_srt" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">Gerar SRT</span><span class="dot on"></span></div>
+            <div class="tile-top"><span class="tile-name">Gerar SRT</span><span class="dot on dot-right"></span></div>
             <div class="tile-sub">Legenda sincronizada para C1</div>
           </div>
-          <div class="tile" data-prompt="captions_overlay" role="button" tabindex="0">
+          <div class="tile tile-last" data-prompt="captions_overlay" role="button" tabindex="0">
             <div class="tile-top"><span class="tile-name">Overlay / MOGRT</span></div>
-            <div class="tile-sub">Preview de estilos + alpha ou editável</div>
+            <div class="tile-sub">Estilos cinéticos + alpha ou editável</div>
           </div>
-          <div class="tile tile-wide" data-local="qc" role="button" tabindex="0">
-            <div class="tile-top"><span class="tile-name">QC antes de exportar</span><span class="dot on"></span></div>
-            <div class="tile-sub">Loudness, voz abafada, foco, choque de movimento e gramática de corte</div>
+        </div>
+        <div class="flow-row">
+          <div class="tile tile-wide tile-last" data-local="qc" role="button" tabindex="0">
+            <div class="tile-top"><span class="tile-name">QC antes de exportar</span><span class="dot on dot-right"></span></div>
+            <div class="tile-sub">Loudness, mono fold-down, voz abafada, ritmo e gramática de corte</div>
           </div>
         </div>
       </div>
