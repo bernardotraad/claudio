@@ -298,3 +298,96 @@ test("executeOps supports all 6 surgical Premiere ops atomically and saves after
   assert.ok(actions.some((a) => a.kind === "remove" && a.count === 1 && a.ripple === true && a.mediaType === "VIDEO"));
   assert.ok(actions.some((a) => a.kind === "set_disabled" && a.disabled === true));
 });
+
+test("buildSequence reuses clips in nested bins with zero imports, trims In/Out, cleans up, and readTimeline reads them back", async () => {
+  const { ppro, actions } = makeMockPremiere();
+  let importCalls = 0;
+  let clearedInOut = 0;
+  const placedVideo = [];
+  const placedAudio = [];
+
+  const nestedClip = {
+    name: "BER_5752.MP4",
+    getMediaFilePath: async () => "/job/VIDEOS/01/BER_5752.MP4",
+    createSetInOutPointsAction: (i, o) => ({ kind: "set_in_out", in_s: i.seconds, out_s: o.seconds }),
+    createClearInOutPointsAction: () => {
+      clearedInOut++;
+      return { kind: "clear_in_out" };
+    },
+  };
+  const nestedFolder = {
+    _isFolder: true,
+    name: "VIDEOS",
+    getItems: async () => [nestedClip],
+  };
+
+  ppro.FolderItem = { cast: (it) => (it && it._isFolder ? it : null) };
+  ppro.ClipProjectItem = { cast: (it) => (it && it.getMediaFilePath ? it : null) };
+
+  const project = await ppro.Project.getActiveProject();
+  const seq = await project.getActiveSequence();
+  project.getRootItem = async () => ({ _isFolder: true, getItems: async () => [nestedFolder] });
+  project.importFiles = async () => {
+    importCalls++;
+    return true;
+  };
+  seq.getVideoTrack = async () => ({ getTrackItems: async () => placedVideo });
+  seq.getAudioTrack = async () => ({ getTrackItems: async () => placedAudio });
+  seq.getVideoTrackCount = async () => 1;
+  seq.getAudioTrackCount = async () => 1;
+
+  ppro.SequenceEditor.getEditor = async () => ({
+    createOverwriteItemAction: (item, time, vTrack, aTrack) => {
+      placedVideo.push({
+        name: item.name,
+        getStartTime: async () => time,
+        getEndTime: async () => ({ seconds: time.seconds + 3.0 }),
+        getInPoint: async () => ({ seconds: 2.0 }),
+        getOutPoint: async () => ({ seconds: 5.0 }),
+        getProjectItem: async () => item,
+        isDisabled: async () => false,
+        createSetDisabledAction: (d) => ({ kind: "set_disabled", d }),
+        getComponentChain: async () => ({ getComponentCount: () => 0, getComponentAtIndex: () => null }),
+      });
+      return { kind: "overwrite", item: item.name, time: time.seconds, vTrack, aTrack };
+    },
+    createRemoveItemsAction: (sel, ripple, mediaType, shift) => ({ kind: "remove", count: sel.items.length, ripple, mediaType, shift }),
+  });
+
+  const bridge = new PremiereBridge(ppro);
+  const res = await bridge.handleRpc("buildSequence", {
+    name: "ONZE20 — Nativa",
+    target: "auto",
+    clips: [
+      {
+        kind: "video",
+        path: "/job/VIDEOS/01/BER_5752.MP4",
+        track_index: 1,
+        tl_in_s: 0.0,
+        tl_out_s: 3.0,
+        src_in_s: 2.0,
+        src_out_s: 5.0,
+        with_audio: true,
+        audio_track_index: 1,
+      },
+    ],
+    markers: [{ at_s: 0.0, name: "Abertura", comment: "Hero shot" }],
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, "native_uxp");
+  assert.equal(res.placed, 1);
+  assert.equal(res.reused_from_project, 1);
+  assert.equal(res.newly_imported, 0);
+  assert.equal(importCalls, 0);
+  assert.equal(clearedInOut, 1);
+  assert.ok(actions.some((a) => a.kind === "set_in_out" && a.in_s === 2.0 && a.out_s === 5.0));
+  assert.ok(actions.some((a) => a.kind === "overwrite" && a.item === "BER_5752.MP4"));
+  assert.ok(actions.some((a) => a.kind === "marker" && a.name === "Abertura"));
+
+  const tl = await bridge.handleRpc("readTimeline", {});
+  assert.equal(tl.clips.length, 1);
+  assert.equal(tl.clips[0].path, "/job/VIDEOS/01/BER_5752.MP4");
+  assert.equal(tl.clips[0].tl_in_s, 0.0);
+  assert.equal(tl.clips[0].src_in_s, 2.0);
+});

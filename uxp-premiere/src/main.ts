@@ -641,8 +641,11 @@ async function runLocalAction(action: string) {
   if (!root) return appendMessage("meta", "Salve ou abra um projeto no Premiere primeiro.");
 
   const meta = LOCAL_ACTION_META[action] || { title: action, start: `Executando ${action}…` };
-  const needsXml = ["stereo", "clean_speech", "sfx", "flatten", "captions_srt", "qc"].includes(action);
+  const needsXml = ["stereo", "clean_speech", "sfx", "flatten", "captions_srt"].includes(action);
   let xml_path: string | null = null;
+  if (action === "qc" && !currentSequence) {
+    return appendMessage("meta", "Abra uma sequência ativa na timeline primeiro.");
+  }
   if (needsXml) {
     xml_path = backupXmlPath(currentProject, currentSequence);
     if (!xml_path) return appendMessage("meta", "Abra uma sequência ativa na timeline primeiro.");

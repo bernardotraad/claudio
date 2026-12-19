@@ -27,19 +27,21 @@ from claudio.timeline.diff import adopt_timeline, diff_timelines
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
 from claudio.timeline.ir import Reframe, TimelineIR
 from claudio.timeline.prproj import read_premiere_captions, write_srt
+from claudio.timeline.uxp_bridge import ir_to_uxp_plan, uxp_timeline_to_ir
 from claudio.timeline.validate import editorial_warnings
 
 DAEMON_URL = f"http://127.0.0.1:{config.env('PORT', '7788')}"
 
-INSTRUCTIONS = """Cláudio v2 — editor assistido para Premiere Pro 25.6+.
+INSTRUCTIONS = """Cláudio v2 — editor assistido nativo para Premiere Pro 25.6+ (SEM XML no dia a dia).
 Fluxo:
 1. media_index / media_search / media_inspect → decupe OLHANDO contact sheets e frames reais.
 2. analyze_takes / analyze_broll / analyze_music → escolhas por evidência.
-3. premiere_state → leia o estado ao vivo; premiere_ops → ajustes cirúrgicos atômicos (Ctrl+Z);
-   premiere_build_sequence / premiere_sync_multicam → sequências novas validadas pelo TimelineIR.
-4. captions / overlays / audio_tools → legendas, overlays com alpha, narração, stereo, limpeza e SFX.
-5. premiere_qc antes de finalizar; recipe() para etapas por tipo de vídeo.
-Regras: nunca sobrescreva a sequência do editor sem pedir; nunca aninhe sequências; mídia/overlay sempre em trilha nova; material em log não é defeito; nunca renderize vídeo final sem autorização."""
+3. premiere_state(include_clips=True) → lê a timeline ao vivo direto via UXP (sem exportar XML);
+   premiere_build_sequence(edit=..., mode='native', target='auto'|'active'|'new') → monta direto no Premiere reaproveitando os clipes dos bins existentes (ZERO XML, ZERO clipe duplicado);
+   premiere_ops → ajustes cirúrgicos atômicos (Ctrl+Z único).
+4. captions / overlays / audio_tools → legendas, overlays RGBA, narração, stereo, limpeza e SFX.
+5. premiere_qc() sem xml_path já lê a timeline ao vivo; recipe() para etapas em 3 fases.
+Regras: prefira SEMPRE montagem nativa (mode='native') sem importar XML; nunca sobrescreva edição existente sem pedir; nunca aninhe sequências; overlay/mídia nova sempre em trilha nova; material em log não é defeito; nunca renderize vídeo final sem autorização."""
 
 mcp = FastMCP("claudio", instructions=INSTRUCTIONS)
 
@@ -296,8 +298,8 @@ def analyze_music(
 # ───────────────────────────── 7–11. Premiere & Timeline ─────────────────────────────
 
 @mcp.tool()
-def premiere_state(xml_path: str | None = None, prproj: str | None = None) -> dict[str, Any]:
-    """Estado ao vivo do Premiere via plugin UXP (projeto, sequência ativa, lista de sequências, trilhas V/A/C, playhead, seleção) ou leitura de XML/.prproj."""
+def premiere_state(xml_path: str | None = None, prproj: str | None = None, include_clips: bool = False) -> dict[str, Any]:
+    """Estado ao vivo do Premiere via UXP (projeto, sequência, trilhas, playhead; include_clips=True lê toda a timeline SEM XML) ou XML/.prproj."""
     if xml_path:
         ir = read_fcp7(xml_path)
         return {"source": "xml", "name": ir.name, "fps": ir.fps, "size": f"{ir.width}x{ir.height}", "duration_s": ir.duration_s, "clips": len(ir.clips), "markers": [m.model_dump() for m in ir.markers]}
@@ -305,6 +307,8 @@ def premiere_state(xml_path: str | None = None, prproj: str | None = None) -> di
         from claudio.timeline.prproj import list_sequences
         return {"source": "prproj", "sequences": list_sequences(prproj)}
     try:
+        if include_clips:
+            return {"source": "uxp_live_timeline", **_daemon_rpc("readTimeline")}
         return {"source": "uxp_live", **_daemon_rpc("getState", {"include_sequences": True})}
     except Exception as e:
         return {"source": "offline", "error": str(e)}
@@ -354,14 +358,43 @@ def premiere_ops(operations: list[dict[str, Any]], label: str = "Cláudio", dry_
 @mcp.tool()
 def premiere_build_sequence(
     edit: dict[str, Any],
-    out_xml: str,
+    out_xml: str | None = None,
     job_root: str | None = None,
+    target: str = "auto",
+    mode: str = "native",
     import_to_premiere: bool = False,
     storyboard: bool = False,
 ) -> Any:
-    """Valida e gera uma sequência nova (TimelineIR -> FCP7 XML único) com rotação em V1/V2+, escala de stills, mixed FPS e links exatos."""
+    """Monta sequência validada pelo TimelineIR direto no Premiere via UXP (mode='native', SEM XML e SEM duplicar clipes; target='auto'|'active'|'new'|'clone_clean') ou exporta FCP7 XML (mode='xml' / offline)."""
     store = JobStore(job_root) if job_root else None
     ir, warns = takes.fit_edit_to_ir(edit, store=store)
+    ew = [w.model_dump() for w in editorial_warnings(ir)]
+
+    use_native = (mode or "native").lower() == "native"
+    if use_native:
+        try:
+            plan = ir_to_uxp_plan(ir, target=target)
+            built = _daemon_rpc("buildSequence", plan, timeout=180.0)
+            if store:
+                store.save_timeline_version(ir.name, ir.model_dump_json(), source="uxp_native")
+            payload: dict[str, Any] = {
+                **built,
+                "duration_s": round(ir.duration_s, 2),
+                "fps": ir.fps,
+                "size": f"{ir.width}x{ir.height}",
+                "fit_warnings": warns,
+                "editorial_warnings": ew,
+            }
+            if storyboard:
+                sb = visual.cut_edge_strip(ir)
+                return [Image(data=visual.to_jpeg(sb, max_side=2400), format="jpeg"), json.dumps(payload, ensure_ascii=False)]
+            return payload
+        except Exception as exc:
+            if not out_xml:
+                raise RuntimeError(f"Falha na montagem nativa UXP (passe out_xml + mode='xml' para fallback offline): {exc}") from exc
+
+    if not out_xml:
+        raise ValueError("out_xml obrigatório quando mode='xml'")
     exp = write_fcp7(ir, out_xml)
     if store:
         store.save_timeline_version(ir.name, ir.model_dump_json(), xml_path=exp["path"])
@@ -373,8 +406,9 @@ def premiere_build_sequence(
             imported = {"error": str(e)}
     payload = {
         **exp,
+        "mode": "xml",
         "fit_warnings": warns,
-        "editorial_warnings": [w.model_dump() for w in editorial_warnings(ir)],
+        "editorial_warnings": ew,
         "imported": imported,
         "artifact": {"kind": "sequence_xml", "label": ir.name, "path": exp["nle_path"]},
     }
@@ -447,9 +481,18 @@ def premiere_qc(
         return pace
     if not xml_path:
         if action == "qc":
-            out_p = _default_export_xml_path()
-            _daemon_rpc("exportXml", {"path": config.nle_path(out_p)})
-            xml_path = str(out_p)
+            # Read live timeline natively via UXP (zero XML export!), falling back to XML only if needed
+            try:
+                tl = _daemon_rpc("readTimeline")
+                ir = uxp_timeline_to_ir(tl)
+                res = qc.qc_timeline(ir, platform=platform)
+                res["editorial_warnings"] = [w.model_dump() for w in editorial_warnings(ir)]
+                res["source"] = "uxp_live"
+                return res
+            except Exception:
+                out_p = _default_export_xml_path()
+                _daemon_rpc("exportXml", {"path": config.nle_path(out_p)})
+                xml_path = str(out_p)
         else:
             raise ValueError("xml_path obrigatório")
     if action == "flatten":

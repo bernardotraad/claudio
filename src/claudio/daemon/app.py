@@ -27,6 +27,7 @@ from claudio.media import clip_search, describe, indexer
 from claudio.media.store import JobStore
 from claudio.motion import captions_render
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
+from claudio.timeline.uxp_bridge import uxp_timeline_to_ir
 from claudio.timeline.validate import editorial_warnings
 
 
@@ -237,10 +238,19 @@ def create_app() -> FastAPI:
                 return res
 
             if action == "qc":
-                await _step(0.15, "Exportando XML da sequência ativa no Premiere…")
-                xml = await _ensure_xml(payload.get("xml_path"))
-                await _step(0.45, "Lendo clipes, trilhas e transições da timeline…")
-                ir = read_fcp7(xml)
+                ir = None
+                if not payload.get("xml_path") and hub.is_premiere_connected:
+                    await _step(0.25, "Lendo timeline ativa direto do Premiere (sem XML)…")
+                    try:
+                        tl = await hub.call_premiere("readTimeline", {}, timeout=30.0)
+                        ir = uxp_timeline_to_ir(tl)
+                    except Exception:
+                        ir = None
+                if ir is None:
+                    await _step(0.20, "Exportando XML da sequência ativa no Premiere…")
+                    xml = await _ensure_xml(payload.get("xml_path"))
+                    await _step(0.45, "Lendo clipes, trilhas e transições da timeline…")
+                    ir = read_fcp7(xml)
                 await _step(0.70, "Checando buracos, áudio, voz abafada e gramática de corte…")
                 rep = await asyncio.to_thread(qc.qc_timeline, ir, platform=payload.get("platform"))
                 ew = [w.model_dump() for w in editorial_warnings(ir)]

@@ -372,25 +372,21 @@ class ChatSession:
             await self.hub.broadcast_panel({"type": "chat_done", "is_error": True})
 
     async def _refresh_active_xml(self) -> str | None:
-        """Export a fresh XML snapshot of the active Premiere sequence so the model never wastes turns grepping."""
+        """Read a live native timeline summary via UXP (zero XML files!) or fall back to XML only if unsupported."""
         st = self.hub.state
         proj, seq = st.get("project"), st.get("sequence")
         if not (self.hub.is_premiere_connected and proj and seq):
             return None
-        proj_dir = Path(config.local_path(str(proj))).parent
-        safe = re.sub(r'[\\/:*?"<>|]+', "_", str(seq))[:60]
-        out_xml = proj_dir / "claudio_backups" / f"{safe}_live.xml"
-        out_xml.parent.mkdir(parents=True, exist_ok=True)
         try:
-            await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": "Exportando sequência ativa do Premiere…"})
-            await self.hub.call_premiere("exportXml", {"path": str(out_xml)}, timeout=20.0)
-            for _ in range(8):
-                if out_xml.is_file() and out_xml.stat().st_size > 0:
-                    return str(out_xml)
-                await asyncio.sleep(0.1)
+            tl = await self.hub.call_premiere("readTimeline", {}, timeout=15.0)
+            clips = tl.get("clips") or []
+            v_n = sum(1 for c in clips if c.get("kind") == "video")
+            a_n = sum(1 for c in clips if c.get("kind") == "audio")
+            self._live_timeline_note = f"clips_ao_vivo={v_n}V/{a_n}A (use premiere_state(include_clips=True) ou premiere_build_sequence(mode='native'))"
+            return None
         except Exception:
-            pass
-        return str(out_xml) if out_xml.is_file() else None
+            self._live_timeline_note = None
+            return None
 
     def _compact_context(self) -> str:
         st = self.hub.state
@@ -399,10 +395,10 @@ class ChatSession:
         sz = st.get("frame_size") or "-"
         ph = f"{float(st.get('playhead_s') or 0):.2f}s"
         sel = len(st.get("selection") or [])
-        xml_bit = f" | active_xml={self._active_xml}" if self._active_xml else ""
+        live_bit = f" | {self._live_timeline_note}" if getattr(self, "_live_timeline_note", None) else ""
         return (
-            f"[Premiere ao vivo] projeto={proj} | seq={seq} ({sz}) | playhead={ph} | sel={sel}{xml_bit}\n"
-            f"(Use as tools mcp__claudio__* diretamente; o active_xml já é a exportação atual da sequência ativa.)\n"
+            f"[Premiere ao vivo] projeto={proj} | seq={seq} ({sz}) | playhead={ph} | sel={sel}{live_bit}\n"
+            f"(Monte direto no Premiere com premiere_build_sequence(mode='native') SEM XML para não duplicar clipes; use premiere_state(include_clips=True) para ler a timeline.)\n"
         )
 
     async def _run_tool_and_emit(self, name: str, args: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:

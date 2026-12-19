@@ -54,7 +54,11 @@ export interface LivePremiereState {
   sequences?: SequenceSummary[];
 }
 
-const normPath = (p: string) => String(p || "").replace(/\\/g, "/").toLowerCase();
+const normPath = (p: string) => String(p || "").replace(/\\/g, "/").normalize("NFC").toLowerCase();
+const baseNameOf = (p: string) => {
+  const parts = normPath(p).split("/");
+  return parts[parts.length - 1] || "";
+};
 const dbToPremiereLevel = (db: number) => Math.pow(10, (db - 15) / 20); // Premiere Level: 1.0 = +15 dB
 
 export class PremiereBridge {
@@ -174,31 +178,100 @@ export class PremiereBridge {
     throw new Error(`Sequência não encontrada: ${query.name || query.guid || "(vazio)"}`);
   }
 
-  private async findProjectItemByPath(rootItem: any, mediaPath: string): Promise<any | null> {
-    const want = normPath(mediaPath);
-    const items = rootItem.getItems ? await rootItem.getItems() : rootItem.children || [];
-    for (const it of items) {
-      if (it.getMediaFilePath) {
-        const mp = await it.getMediaFilePath();
-        if (normPath(mp) === want) return it;
-      }
-      if (it.getItems) {
-        const sub = await this.findProjectItemByPath(it, mediaPath);
-        if (sub) return sub;
+  private asFolderItem(item: any): any | null {
+    const ppro = this.ppro;
+    if (ppro?.FolderItem && typeof ppro.FolderItem.cast === "function") {
+      try {
+        const f = ppro.FolderItem.cast(item);
+        if (f) return f;
+      } catch {
+        /* not a folder */
       }
     }
+    if (item && typeof item.getItems === "function") return item;
     return null;
   }
 
-  private async ensureImported(project: any, mediaPath: string): Promise<any> {
+  private asClipItem(item: any): any | null {
+    const ppro = this.ppro;
+    if (ppro?.ClipProjectItem && typeof ppro.ClipProjectItem.cast === "function") {
+      try {
+        const c = ppro.ClipProjectItem.cast(item);
+        if (c) return c;
+      } catch {
+        /* not a clip */
+      }
+    }
+    return item || null;
+  }
+
+  private async buildProjectItemMap(rootItem: any): Promise<{ byPath: Map<string, any>; byName: Map<string, any> }> {
+    const byPath = new Map<string, any>();
+    const byName = new Map<string, any>();
+    const walk = async (folder: any) => {
+      const items = folder.getItems ? Array.from((await folder.getItems()) || []) : folder.children || [];
+      for (const it of items) {
+        const clip = this.asClipItem(it);
+        if (clip && typeof clip.getMediaFilePath === "function") {
+          try {
+            const mp = await clip.getMediaFilePath();
+            if (mp) {
+              const np = normPath(mp);
+              if (!byPath.has(np)) byPath.set(np, it);
+              const bn = baseNameOf(mp);
+              if (bn && !byName.has(bn)) byName.set(bn, it);
+            }
+          } catch {
+            /* ignore non-media items */
+          }
+        }
+        const nm = String(it?.name || "").normalize("NFC").toLowerCase();
+        if (nm && !byName.has(nm)) byName.set(nm, it);
+
+        const subFolder = this.asFolderItem(it);
+        if (subFolder && subFolder !== folder) {
+          await walk(subFolder);
+        }
+      }
+    };
+    const rootFolder = this.asFolderItem(rootItem) || rootItem;
+    await walk(rootFolder);
+    return { byPath, byName };
+  }
+
+  private async findProjectItemByPath(rootItem: any, mediaPath: string): Promise<any | null> {
+    const map = await this.buildProjectItemMap(rootItem);
+    const want = normPath(mediaPath);
+    if (map.byPath.has(want)) return map.byPath.get(want);
+    const bn = baseNameOf(mediaPath);
+    if (bn && map.byName.has(bn)) return map.byName.get(bn);
+    return null;
+  }
+
+  private async ensureImported(project: any, mediaPath: string, itemMap?: { byPath: Map<string, any>; byName: Map<string, any> }): Promise<{ item: any; reused: boolean }> {
+    const want = normPath(mediaPath);
+    const bn = baseNameOf(mediaPath);
+    if (itemMap) {
+      const hit = itemMap.byPath.get(want) || (bn ? itemMap.byName.get(bn) : null);
+      if (hit) return { item: hit, reused: true };
+    }
     const root = await project.getRootItem();
     let item = await this.findProjectItemByPath(root, mediaPath);
-    if (!item) {
-      await project.importFiles([mediaPath], true, root, false);
-      item = await this.findProjectItemByPath(root, mediaPath);
+    if (item) {
+      if (itemMap) {
+        itemMap.byPath.set(want, item);
+        if (bn) itemMap.byName.set(bn, item);
+      }
+      return { item, reused: true };
     }
+    await project.importFiles([mediaPath], true, root, false);
+    item = await this.findProjectItemByPath(root, mediaPath);
     if (!item) throw new Error(`Não foi possível importar no projeto: ${mediaPath}`);
-    return item;
+    if (itemMap) {
+      itemMap.byPath.set(want, item);
+      if (bn) itemMap.byName.set(bn, item);
+    }
+    return { item, reused: false };
   }
 
   private async getComponents(trackItem: any): Promise<any[]> {
@@ -369,14 +442,14 @@ export class PremiereBridge {
     const seq = await project?.getActiveSequence();
     if (!project || !seq) throw new Error("Abra uma sequência ativa antes de colocar o overlay.");
 
-    const item = await this.ensureImported(project, movPath);
+    const { item } = await this.ensureImported(project, movPath);
     const editor = await ppro.SequenceEditor.getEditor(seq);
     const newVideoTrackIndex = await seq.getVideoTrackCount();
     const atTime = await ppro.TickTime.createWithSeconds(atSeconds);
 
     project.lockedAccess(() => {
       project.executeTransaction((compound: any) => {
-        const act = editor.createOverwriteItemAction(item, atTime, newVideoTrackIndex, -1);
+        const act = editor.createOverwriteItemAction(item, atTime, newVideoTrackIndex, 0);
         compound.addAction(act);
       }, "Cláudio: Colocar overlay");
     });
@@ -388,7 +461,7 @@ export class PremiereBridge {
     const project = await ppro.Project.getActiveProject();
     const seq = await project?.getActiveSequence();
     if (!project || !seq) throw new Error("Abra uma sequência ativa para importar legendas.");
-    const item = await this.ensureImported(project, srtPath);
+    const { item } = await this.ensureImported(project, srtPath);
     if (seq.createCaptionTrack) {
       const ok = await seq.createCaptionTrack(item, 0);
       return { ok: Boolean(ok), imported: true };
@@ -427,17 +500,18 @@ export class PremiereBridge {
     const ppro = this.ensurePpro();
     const project = await ppro.Project.getActiveProject();
     if (!project) throw new Error("Nenhum projeto aberto.");
-    const item = await this.ensureImported(project, mediaPath);
+    const { item } = await this.ensureImported(project, mediaPath);
+    const clipItem = this.asClipItem(item) || item;
     if (ppro.SourceMonitor?.openProjectItem) {
       await ppro.SourceMonitor.openProjectItem(item);
     }
-    if (inS != null && item.setInPoint) {
+    if (inS != null && clipItem.setInPoint) {
       const ti = await ppro.TickTime.createWithSeconds(inS);
-      await item.setInPoint(ti);
+      await clipItem.setInPoint(ti);
     }
-    if (outS != null && item.setOutPoint) {
+    if (outS != null && clipItem.setOutPoint) {
       const to = await ppro.TickTime.createWithSeconds(outS);
-      await item.setOutPoint(to);
+      await clipItem.setOutPoint(to);
     }
     return { ok: true, name: item.name || mediaPath };
   }
@@ -549,7 +623,7 @@ export class PremiereBridge {
         }
         prepared.push({ op, targetSeq });
       } else if (op.op === "overwrite_clip" || op.op === "insert_clip") {
-        const item = await this.ensureImported(project, op.path);
+        const { item } = await this.ensureImported(project, op.path);
         const time = await ppro.TickTime.createWithSeconds(Number(op.at_s ?? 0));
         prepared.push({ op, item, time });
       } else if (op.op === "move_clip") {
@@ -765,12 +839,495 @@ export class PremiereBridge {
     return { ok: true, applied, notes, ...(listedSequences ? { sequences: listedSequences } : {}) };
   }
 
+  /**
+   * Read the active Premiere timeline natively via UXP DOM — zero XML export needed.
+   */
+  async readTimeline(): Promise<Record<string, any>> {
+    const ppro = this.ensurePpro();
+    const project = await ppro.Project.getActiveProject();
+    if (!project) throw new Error("Nenhum projeto aberto no Premiere Pro.");
+    const seq = await project.getActiveSequence();
+    if (!seq) throw new Error("Nenhuma sequência ativa no Premiere Pro.");
+
+    const frameSize = seq.getFrameSize ? await seq.getFrameSize() : null;
+    const pos = seq.getPlayerPosition ? await seq.getPlayerPosition() : null;
+    const vCount = seq.getVideoTrackCount ? Number(await seq.getVideoTrackCount()) : 0;
+    const aCount = seq.getAudioTrackCount ? Number(await seq.getAudioTrackCount()) : 0;
+    let cCount = 0;
+    if (seq.getCaptionTrackCount) {
+      try { cCount = Number(await seq.getCaptionTrackCount()) || 0; } catch { cCount = 0; }
+    }
+
+    const clips: Array<Record<string, any>> = [];
+    const readTrackKind = async (kind: "video" | "audio", count: number) => {
+      for (let tIdx = 0; tIdx < count; tIdx++) {
+        let items: any[] = [];
+        try {
+          items = await this.getTrackItems(seq, kind, tIdx);
+        } catch {
+          continue;
+        }
+        for (let cIdx = 0; cIdx < items.length; cIdx++) {
+          const it = items[cIdx];
+          const st = it.getStartTime ? await it.getStartTime() : it.start;
+          const en = it.getEndTime ? await it.getEndTime() : it.end;
+          const inp = it.getInPoint ? await it.getInPoint() : null;
+          const outp = it.getOutPoint ? await it.getOutPoint() : null;
+          const nm = it.getName ? await it.getName() : (it.name || "");
+          const disabled = it.isDisabled ? Boolean(await it.isDisabled()) : false;
+          const speed = it.getSpeed ? Number(await it.getSpeed()) : 1.0;
+          const reversed = it.isSpeedReversed ? Boolean(await it.isSpeedReversed()) : false;
+          const adj = it.isAdjustmentLayer ? Boolean(await it.isAdjustmentLayer()) : false;
+
+          let mediaPath: string | null = null;
+          let isNested = false;
+          if (typeof it.getProjectItem === "function") {
+            try {
+              const pi = await it.getProjectItem();
+              const ci = this.asClipItem(pi);
+              if (ci && typeof ci.getMediaFilePath === "function") {
+                mediaPath = (await ci.getMediaFilePath()) || null;
+              }
+              if (ci && typeof ci.isSequence === "function") {
+                isNested = Boolean(await ci.isSequence());
+              }
+            } catch {
+              /* non-media track item */
+            }
+          }
+
+          const tlIn = Number(st?.seconds ?? 0);
+          const tlOut = Number(en?.seconds ?? tlIn);
+          clips.push({
+            kind,
+            track_index: tIdx + 1, // 1-based matching TimelineIR
+            clip_index: cIdx,      // 0-based matching premiere_ops
+            name: String(nm || ""),
+            path: mediaPath,
+            tl_in_s: Math.round(tlIn * 10000) / 10000,
+            tl_out_s: Math.round(tlOut * 10000) / 10000,
+            src_in_s: Math.round(Number(inp?.seconds ?? 0) * 10000) / 10000,
+            src_out_s: Math.round(Number(outp?.seconds ?? Math.max(0, tlOut - tlIn)) * 10000) / 10000,
+            duration_s: Math.round(Math.max(0, tlOut - tlIn) * 10000) / 10000,
+            enabled: !disabled,
+            speed,
+            reversed,
+            is_adjustment_layer: adj,
+            is_nested: isNested,
+          });
+        }
+      }
+    };
+
+    await readTrackKind("video", vCount);
+    await readTrackKind("audio", aCount);
+
+    const markers: Array<Record<string, any>> = [];
+    if (ppro.Markers && typeof ppro.Markers.getMarkers === "function") {
+      try {
+        const ms = await ppro.Markers.getMarkers(seq);
+        const list = ms?.getMarkers ? Array.from((await ms.getMarkers()) || []) : [];
+        for (const m of list as any[]) {
+          const st = m.getStart ? await m.getStart() : m.start;
+          const dur = m.getDuration ? await m.getDuration() : m.duration;
+          markers.push({
+            name: String((m.getName ? await m.getName() : m.name) || ""),
+            comment: String((m.getComments ? await m.getComments() : m.comment) || ""),
+            start_s: Number(st?.seconds ?? 0),
+            duration_s: Number(dur?.seconds ?? 0),
+          });
+        }
+      } catch {
+        /* markers optional */
+      }
+    }
+
+    let fps = 24.0;
+    if (seq.timebase) {
+      const tb = Number(seq.timebase);
+      if (Number.isFinite(tb) && tb > 1e9) {
+        fps = Math.round((254016000000 / tb) * 1000) / 1000;
+      } else if (typeof seq.timebase === "string" && seq.timebase.includes("/")) {
+        const [a, b] = seq.timebase.split("/").map(Number);
+        if (a > 0 && b > 0) fps = Math.round((a / b) * 1000) / 1000;
+      } else if (Number.isFinite(tb) && tb > 0 && tb <= 240) {
+        fps = tb;
+      }
+    }
+
+    return {
+      project: project.path || null,
+      sequence: seq.name || "",
+      guid: String(seq.guid ?? ""),
+      width: Number(frameSize?.width ?? 1920),
+      height: Number(frameSize?.height ?? 1080),
+      fps,
+      timebase: seq.timebase ? String(seq.timebase) : null,
+      playhead_s: Number(pos?.seconds ?? 0),
+      video_tracks: vCount,
+      audio_tracks: aCount,
+      caption_tracks: cCount,
+      clips,
+      markers,
+    };
+  }
+
+  private async countClipsInSequence(seq: any): Promise<number> {
+    let total = 0;
+    const vCount = seq.getVideoTrackCount ? Number(await seq.getVideoTrackCount()) : 0;
+    const aCount = seq.getAudioTrackCount ? Number(await seq.getAudioTrackCount()) : 0;
+    for (let i = 0; i < vCount; i++) {
+      try { total += (await this.getTrackItems(seq, "video", i)).length; } catch { /* ignore */ }
+    }
+    for (let i = 0; i < aCount; i++) {
+      try { total += (await this.getTrackItems(seq, "audio", i)).length; } catch { /* ignore */ }
+    }
+    return total;
+  }
+
+  private async clearSequenceClips(project: any, seq: any): Promise<number> {
+    const ppro = this.ensurePpro();
+    const editor = await ppro.SequenceEditor.getEditor(seq);
+    if (!editor?.createRemoveItemsAction) return 0;
+    const vCount = seq.getVideoTrackCount ? Number(await seq.getVideoTrackCount()) : 0;
+    const aCount = seq.getAudioTrackCount ? Number(await seq.getAudioTrackCount()) : 0;
+    const toRemove: Array<{ item: any; mediaType: any }> = [];
+    const vMT = ppro.Constants?.MediaType?.VIDEO ?? ppro.Constants?.MediaType?.ANY ?? 0;
+    const aMT = ppro.Constants?.MediaType?.AUDIO ?? ppro.Constants?.MediaType?.ANY ?? 0;
+    for (let i = 0; i < vCount; i++) {
+      try {
+        for (const it of await this.getTrackItems(seq, "video", i)) toRemove.push({ item: it, mediaType: vMT });
+      } catch { /* ignore */ }
+    }
+    for (let i = 0; i < aCount; i++) {
+      try {
+        for (const it of await this.getTrackItems(seq, "audio", i)) toRemove.push({ item: it, mediaType: aMT });
+      } catch { /* ignore */ }
+    }
+    if (toRemove.length === 0) return 0;
+    project.lockedAccess(() => {
+      project.executeTransaction((compound: any) => {
+        for (const { item, mediaType } of toRemove) {
+          const sel = this.createSingleItemSelection(item);
+          compound.addAction(editor.createRemoveItemsAction(sel, false, mediaType, false));
+        }
+      }, "Cláudio: Limpar cópia da sequência");
+    });
+    return toRemove.length;
+  }
+
+  private async findTrackItemNear(seq: any, kind: "video" | "audio", trackIdx0: number, targetStartS: number): Promise<any | null> {
+    try {
+      const items = await this.getTrackItems(seq, kind, trackIdx0);
+      let best: any = null;
+      let bestDiff = 0.12;
+      for (const it of items) {
+        const st = it.getStartTime ? await it.getStartTime() : it.start;
+        const diff = Math.abs(Number(st?.seconds ?? -999) - targetStartS);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          best = it;
+        }
+      }
+      return best;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Build a full edit natively inside Premiere Pro via UXP — ZERO XML import, ZERO duplicate clips!
+   * Reuses existing ProjectItems from the editor's bins, places cuts with exact source In/Out,
+   * and applies motion, opacity, volume/keyframes, disabled alternates, and markers.
+   */
+  async buildSequence(plan: {
+    name?: string;
+    target?: "auto" | "active" | "new" | "clone_clean";
+    clear_existing?: boolean;
+    clips: Array<{
+      kind: "video" | "audio" | "still";
+      path: string;
+      track_index: number;
+      tl_in_s: number;
+      tl_out_s: number;
+      src_in_s: number;
+      src_out_s: number;
+      enabled?: boolean;
+      with_audio?: boolean;
+      audio_track_index?: number;
+      scale_pct?: number;
+      rotation_deg?: number;
+      position_x?: number;
+      position_y?: number;
+      opacity_pct?: number;
+      gain_db?: number;
+      volume_keyframes?: Array<{ time_s: number; db: number }>;
+    }>;
+    markers?: Array<{ at_s: number; name: string; comment?: string }>;
+  }): Promise<Record<string, any>> {
+    const ppro = this.ensurePpro();
+    const project = await ppro.Project.getActiveProject();
+    if (!project) throw new Error("Nenhum projeto aberto no Premiere Pro.");
+
+    const targetMode = plan.target || "auto";
+    let seq = await project.getActiveSequence();
+    const seqName = String(plan.name || "Cláudio — Montagem");
+    const notes: string[] = [];
+
+    // 1. Resolve target sequence (never clobber an existing edit unexpectedly in 'auto' mode)
+    const existingCount = seq ? await this.countClipsInSequence(seq) : 0;
+    const needsNew =
+      !seq ||
+      targetMode === "new" ||
+      targetMode === "clone_clean" ||
+      (targetMode === "auto" && existingCount > 0);
+
+    if (needsNew) {
+      if (seq && typeof seq.createCloneAction === "function") {
+        // Clone active sequence so we inherit exact resolution, FPS, and audio sample rate!
+        const beforeGuids = new Set(
+          (Array.from((await project.getSequences?.()) || []) as any[]).map((s) => String(s.guid ?? s.name ?? ""))
+        );
+        project.lockedAccess(() => {
+          project.executeTransaction((compound: any) => {
+            compound.addAction(seq.createCloneAction());
+          }, `Cláudio: Duplicar sequência base`);
+        });
+        const afterSeqs = Array.from((await project.getSequences?.()) || []) as any[];
+        const cloned = afterSeqs.find((s) => !beforeGuids.has(String(s.guid ?? s.name ?? "")));
+        if (cloned) {
+          if (project.setActiveSequence) await project.setActiveSequence(cloned);
+          if (project.openSequence) {
+            try { await project.openSequence(cloned); } catch { /* optional */ }
+          }
+          seq = cloned;
+          await this.clearSequenceClips(project, seq);
+          notes.push(`Sequência clonada e limpa herdando formato (${seq.name || seqName})`);
+        }
+      } else if (typeof project.createSequence === "function") {
+        const created = await project.createSequence(seqName);
+        if (created) {
+          seq = created;
+          if (project.setActiveSequence) await project.setActiveSequence(seq);
+          if (project.openSequence) {
+            try { await project.openSequence(seq); } catch { /* optional */ }
+          }
+          notes.push(`Sequência nova criada: ${seq.name || seqName}`);
+        }
+      }
+    } else if (plan.clear_existing && existingCount > 0) {
+      await this.clearSequenceClips(project, seq);
+      notes.push("Clipes anteriores limpos na sequência ativa.");
+    }
+
+    if (!seq) throw new Error("Crie ou abra uma sequência no Premiere antes de montar.");
+
+    const editor = await ppro.SequenceEditor.getEditor(seq);
+    if (!editor?.createOverwriteItemAction) {
+      throw new Error("SequenceEditor não expõe createOverwriteItemAction().");
+    }
+
+    // 2. Index existing ProjectItems across all bins ONCE (zero duplicate clips!)
+    const root = await project.getRootItem();
+    const itemMap = await this.buildProjectItemMap(root);
+
+    const clips = plan.clips || [];
+    const maxAudioIdx = Math.max(
+      2,
+      ...clips.map((c) => (c.kind === "audio" ? c.track_index : (c.audio_track_index ?? 0)))
+    );
+    const scratchAudioTrack0 = maxAudioIdx + 1; // guaranteed empty scratch track for stripping b-roll camera audio
+
+    let placed = 0;
+    let reusedCount = 0;
+    let importedCount = 0;
+    const touchedClipItems = new Set<any>();
+    const audioMT = ppro.Constants?.MediaType?.AUDIO ?? ppro.Constants?.MediaType?.ANY ?? 0;
+
+    // 3. Place each clip using existing ProjectItem + exact source In/Out
+    for (const c of clips) {
+      const { item, reused } = await this.ensureImported(project, c.path, itemMap);
+      if (reused) reusedCount++;
+      else importedCount++;
+
+      const clipItem = this.asClipItem(item) || item;
+      const isAudio = c.kind === "audio";
+      const isStill = c.kind === "still";
+      const vTrack0 = isAudio ? 0 : Math.max(0, Number(c.track_index || 1) - 1);
+      const aTrack0 = isAudio
+        ? Math.max(0, Number(c.track_index || 1) - 1)
+        : c.with_audio
+          ? Math.max(0, Number(c.audio_track_index || c.track_index || 1) - 1)
+          : scratchAudioTrack0;
+
+      const tlInTick = await ppro.TickTime.createWithSeconds(Math.max(0, Number(c.tl_in_s || 0)));
+      const hasSrcTrim = !isStill && Number(c.src_out_s) > Number(c.src_in_s);
+      const srcInTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(c.src_in_s || 0))) : null;
+      const srcOutTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(c.src_out_s || 0))) : null;
+
+      project.lockedAccess(() => {
+        project.executeTransaction((compound: any) => {
+          if (hasSrcTrim && srcInTick && srcOutTick) {
+            if (typeof clipItem.createSetInOutPointsAction === "function") {
+              compound.addAction(clipItem.createSetInOutPointsAction(srcInTick, srcOutTick));
+              touchedClipItems.add(clipItem);
+            } else {
+              if (typeof clipItem.createSetInPointAction === "function") {
+                compound.addAction(clipItem.createSetInPointAction(srcInTick));
+                touchedClipItems.add(clipItem);
+              }
+              if (typeof clipItem.createSetOutPointAction === "function") {
+                compound.addAction(clipItem.createSetOutPointAction(srcOutTick));
+                touchedClipItems.add(clipItem);
+              }
+            }
+          }
+          compound.addAction(editor.createOverwriteItemAction(item, tlInTick, vTrack0, aTrack0));
+        }, `Cláudio: ${seqName}`);
+      });
+      placed++;
+
+      // Strip unwanted linked camera audio for video-only / b-roll clips
+      if (!isAudio && !isStill && !c.with_audio && editor.createRemoveItemsAction) {
+        const strayAudio = await this.findTrackItemNear(seq, "audio", scratchAudioTrack0, Number(c.tl_in_s || 0));
+        if (strayAudio) {
+          project.lockedAccess(() => {
+            project.executeTransaction((compound: any) => {
+              const sel = this.createSingleItemSelection(strayAudio);
+              compound.addAction(editor.createRemoveItemsAction(sel, false, audioMT, false));
+            }, `Cláudio: Remover áudio de b-roll`);
+          });
+        }
+      }
+
+      // Post-placement adjustments on the placed TrackItem (still end time, disabled, motion, volume)
+      const placedItem = await this.findTrackItemNear(seq, isAudio ? "audio" : "video", isAudio ? aTrack0 : vTrack0, Number(c.tl_in_s || 0));
+      if (placedItem) {
+        const postParams: Array<{ param: any; value: any }> = [];
+        let volParam: any = null;
+        let volLevel: number | null = null;
+        let volWasTV = false;
+        const volKfs: Array<{ tick: any; level: number }> = [];
+        const stillEndTick = isStill && Number(c.tl_out_s) > Number(c.tl_in_s)
+          ? await ppro.TickTime.createWithSeconds(Number(c.tl_out_s))
+          : null;
+
+        if (!isAudio) {
+          if (c.scale_pct != null && Math.abs(Number(c.scale_pct) - 100) > 0.05) {
+            const p = await this.findComponentParam(placedItem, /(Motion|Movimento)/i, /^(Scale|Escala)$/i);
+            if (p) postParams.push({ param: p, value: Number(c.scale_pct) });
+          }
+          if (c.rotation_deg != null && Math.abs(Number(c.rotation_deg)) > 0.05) {
+            const p = await this.findComponentParam(placedItem, /(Motion|Movimento)/i, /^(Rotation|Rota[çc][ãa]o)$/i);
+            if (p) postParams.push({ param: p, value: Number(c.rotation_deg) });
+          }
+          if (c.position_x != null || c.position_y != null) {
+            const p = await this.findComponentParam(placedItem, /(Motion|Movimento)/i, /^(Position|Posi[çc][ãa]o)$/i);
+            if (p) {
+              const x = c.position_x != null ? Number(c.position_x) : 0.5;
+              const y = c.position_y != null ? Number(c.position_y) : 0.5;
+              const pt = typeof ppro.PointF === "function" ? new ppro.PointF(x, y) : { x, y };
+              postParams.push({ param: p, value: pt });
+            }
+          }
+          if (c.opacity_pct != null && Math.abs(Number(c.opacity_pct) - 100) > 0.05) {
+            const p = await this.findComponentParam(placedItem, /(Opacity|Opacidade)/i, /^(Opacity|Opacidade)$/i);
+            if (p) postParams.push({ param: p, value: Number(c.opacity_pct) });
+          }
+        } else {
+          if (Array.isArray(c.volume_keyframes) && c.volume_keyframes.length > 0) {
+            volParam = await this.findComponentParam(placedItem, /(Volume|AUVolume)/i, /^(Level|N[ií]vel|Volume)$/i);
+            if (volParam) {
+              for (const kf of c.volume_keyframes) {
+                volKfs.push({ tick: await ppro.TickTime.createWithSeconds(Number(kf.time_s)), level: dbToPremiereLevel(Number(kf.db)) });
+              }
+            }
+          } else if (c.gain_db != null && Math.abs(Number(c.gain_db)) > 0.05) {
+            volParam = await this.findComponentParam(placedItem, /(Volume|AUVolume)/i, /^(Level|N[ií]vel|Volume)$/i);
+            if (volParam) {
+              volWasTV = volParam.isTimeVarying ? Boolean(await volParam.isTimeVarying()) : false;
+              volLevel = dbToPremiereLevel(Number(c.gain_db));
+            }
+          }
+        }
+
+        const needDisable = c.enabled === false && typeof placedItem.createSetDisabledAction === "function";
+        if (stillEndTick || needDisable || postParams.length > 0 || volKfs.length > 0 || volLevel !== null) {
+          project.lockedAccess(() => {
+            project.executeTransaction((compound: any) => {
+              if (stillEndTick && typeof placedItem.createSetEndAction === "function") {
+                compound.addAction(placedItem.createSetEndAction(stillEndTick));
+              }
+              if (needDisable) {
+                compound.addAction(placedItem.createSetDisabledAction(true));
+              }
+              for (const { param, value } of postParams) {
+                compound.addAction(param.createSetValueAction(param.createKeyframe(value), true));
+              }
+              if (volParam && volKfs.length > 0) {
+                if (volParam.createSetTimeVaryingAction) compound.addAction(volParam.createSetTimeVaryingAction(true));
+                for (const { tick, level } of volKfs) {
+                  const kf = volParam.createKeyframe(level);
+                  if (kf && typeof kf === "object") kf.position = tick;
+                  compound.addAction(volParam.createAddKeyframeAction(kf));
+                }
+              } else if (volParam && volLevel !== null) {
+                if (volWasTV && volParam.createSetTimeVaryingAction) compound.addAction(volParam.createSetTimeVaryingAction(false));
+                compound.addAction(volParam.createSetValueAction(volParam.createKeyframe(volLevel), true));
+              }
+            }, `Cláudio: Ajustes de clipe`);
+          });
+        }
+      }
+    }
+
+    // 4. Clear temporary In/Out marks on ProjectItems so bins stay clean + add sequence markers
+    const markerTicks: Array<{ m: any; tick: any }> = [];
+    for (const m of plan.markers || []) {
+      markerTicks.push({ m, tick: await ppro.TickTime.createWithSeconds(Math.max(0, Number(m.at_s || 0))) });
+    }
+    if (touchedClipItems.size > 0 || markerTicks.length > 0) {
+      project.lockedAccess(() => {
+        project.executeTransaction((compound: any) => {
+          for (const ci of touchedClipItems) {
+            if (typeof ci.createClearInOutPointsAction === "function") {
+              compound.addAction(ci.createClearInOutPointsAction());
+            }
+          }
+          if (seq.markers?.createAddMarkerAction) {
+            for (const { m, tick } of markerTicks) {
+              compound.addAction(
+                seq.markers.createAddMarkerAction(String(m.name || "Cláudio"), "Comment", tick, 0, String(m.comment || ""))
+              );
+            }
+          }
+        }, `Cláudio: Marcadores e limpeza`);
+      });
+    }
+
+    return {
+      ok: true,
+      mode: "native_uxp",
+      sequence: seq.name || seqName,
+      guid: String(seq.guid ?? ""),
+      placed,
+      reused_from_project: reusedCount,
+      newly_imported: importedCount,
+      markers: markerTicks.length,
+      notes,
+    };
+  }
+
   async handleRpc(method: string, params: Record<string, any>): Promise<any> {
     switch (method) {
       case "getState":
         return this.getState(Boolean(params?.include_sequences ?? false));
       case "listSequences":
         return this.listSequences();
+      case "readTimeline":
+        return this.readTimeline();
+      case "buildSequence":
+        return this.buildSequence(params as any);
       case "exportXml":
         return this.exportActiveXml(params.path);
       case "importXml":
