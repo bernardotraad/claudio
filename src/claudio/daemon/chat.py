@@ -37,8 +37,10 @@ PROVIDER_MODELS: dict[str, list[dict[str, str]]] = {
         {"id": "haiku", "label": "Haiku (rápido)"},
     ],
     "gemini": [
-        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
-        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+        {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (padrão)"},
+        {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+        {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon"},
+        {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (rápido)"},
     ],
     "openai": [
         {"id": "gpt-4.1", "label": "GPT-4.1"},
@@ -149,11 +151,21 @@ def _find_claude_exe() -> str | None:
     return _find_cli("claude", (str(env_c),) if env_c else ())
 
 
+def _find_agy_exe() -> str | None:
+    env_a = config.env("AGY")
+    extras: list[str] = [str(env_a)] if env_a else []
+    if config.IS_WIN:
+        localapp = os.environ.get("LOCALAPPDATA", "")
+        if localapp:
+            extras.append(os.path.join(localapp, "agy", "bin", "agy.exe"))
+    return _find_cli("agy", tuple(extras))
+
+
 def providers_status() -> dict[str, Any]:
     """Live availability of all 4 providers (never exposes raw API keys)."""
     claude_cli = _find_claude_exe()
     anth_key = bool(get_api_key("anthropic_api_key", "ANTHROPIC_API_KEY"))
-    gem_cli = _find_cli("gemini")
+    agy_cli = _find_agy_exe()
     gem_key = bool(get_api_key("gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"))
     codex_cli = _find_cli("codex")
     oai_key = bool(get_api_key("openai_api_key", "OPENAI_API_KEY"))
@@ -173,11 +185,11 @@ def providers_status() -> dict[str, Any]:
             },
             {
                 "id": "gemini",
-                "label": "Gemini",
-                "ready": bool(gem_cli or gem_key),
-                "auth": "login" if gem_cli else ("api_key" if gem_key else "missing"),
-                "mode": "Gemini CLI (conta Google)" if gem_cli else ("Gemini API" if gem_key else "sem CLI (npm i -g @google/gemini-cli)"),
-                "install_hint": "npm i -g @google/gemini-cli && gemini",
+                "label": "Gemini (Antigravity)",
+                "ready": bool(agy_cli or gem_key),
+                "auth": "login" if agy_cli else ("api_key" if gem_key else "missing"),
+                "mode": "Antigravity CLI (conta Google)" if agy_cli else ("Gemini API" if gem_key else "sem agy CLI"),
+                "install_hint": "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy",
                 "models": PROVIDER_MODELS["gemini"],
             },
             {
@@ -268,6 +280,7 @@ class ChatSession:
     def __init__(self, hub: PremiereHub) -> None:
         self.hub = hub
         self.session_id: str | None = None
+        self.agy_conversation_id: str | None = None
         self.provider: str = str(config.env("CHAT_PROVIDER", "claude"))
         self.model: str = str(config.env("CHAT_MODEL", "sonnet"))
         self._proc: asyncio.subprocess.Process | None = None
@@ -291,6 +304,7 @@ class ChatSession:
             "version": 2,
             "project": self.project_path,
             "session_id": self.session_id,
+            "agy_conversation_id": self.agy_conversation_id,
             "provider": self.provider,
             "model": self.model,
             "history": self.history[-60:],
@@ -319,6 +333,7 @@ class ChatSession:
         if norm != self.project_path:
             self.project_path = norm
             self.session_id = None
+            self.agy_conversation_id = None
             self.history = []
             self.events = []
             fp = self._chat_file(norm)
@@ -327,6 +342,7 @@ class ChatSession:
                     data = json.loads(fp.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
                         self.session_id = data.get("session_id")
+                        self.agy_conversation_id = data.get("agy_conversation_id")
                         self.history = list(data.get("history") or [])
                         self.events = list(data.get("events") or [])
                 except (OSError, ValueError):
@@ -342,6 +358,7 @@ class ChatSession:
         if project_path is not None:
             self.project_path = config.local_path(project_path) if project_path else None
         self.session_id = None
+        self.agy_conversation_id = None
         self.history.clear()
         self.events.clear()
         self._save_state()
@@ -438,8 +455,8 @@ class ChatSession:
 
         try:
             if prov == "gemini":
-                if _find_cli("gemini"):
-                    return await self._send_gemini_cli(text, mdl, job_root)
+                if _find_agy_exe():
+                    return await self._send_agy_cli(text, mdl, job_root)
                 return await self._send_gemini(text, mdl)
             if prov == "openai":
                 if _find_cli("codex"):
@@ -547,34 +564,35 @@ class ChatSession:
             self._save_state()
         return {"ok": rc == 0, "reply": full_reply, "session_id": self.session_id, "cost_usd": cost_usd}
 
-    # ── 2a. Google Gemini CLI (conta Google / OAuth — sem API key!) ──
+    # ── 2a. Google Antigravity CLI (`agy` — conta Google, Gemini 4 Neon/Carbon/Hydrogen, sem API key!) ──
 
-    async def _send_gemini_cli(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
-        exe = _find_cli("gemini") or "gemini"
-        mcp_cmd, mcp_args = _mcp_server_command()
+    async def _send_agy_cli(self, text: str, model: str, job_root: str | None) -> dict[str, Any]:
+        exe = _find_agy_exe() or "agy"
         cwd = config.local_path(job_root) if job_root else (
-            str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else tempfile.gettempdir()
+            str(config.job_of(self.hub.state["project"])) if self.hub.state.get("project") else os.path.expanduser("~")
         )
-        # Ensure workspace .gemini/settings.json registers only our lean `claudio` MCP server
-        gem_dir = Path(cwd) / ".gemini" if os.path.isdir(cwd) else (Path(tempfile.gettempdir()) / "claudio-gemini" / ".gemini")
-        gem_dir.mkdir(parents=True, exist_ok=True)
-        gsettings = gem_dir / "settings.json"
-        cur_cfg: dict[str, Any] = {}
-        if gsettings.is_file():
-            try:
-                cur_cfg = json.loads(gsettings.read_text(encoding="utf-8"))
-            except ValueError:
-                cur_cfg = {}
-        servers = dict(cur_cfg.get("mcpServers") or {})
-        servers["claudio"] = {"command": mcp_cmd, "args": mcp_args}
-        cur_cfg["mcpServers"] = servers
-        gsettings.write_text(json.dumps(cur_cfg, indent=2), encoding="utf-8")
+        prompt = (
+            self._compact_context()
+            + "(No Antigravity CLI, use o servidor MCP `claudio-v2` via call_mcp_tool para operar o Premiere e o índice.)\n"
+            + text
+        )
+        args = [
+            exe, "-p", prompt,
+            "--output-format", "stream-json",
+            "--model", model,
+            "--dangerously-skip-permissions",
+        ]
+        if self.agy_conversation_id:
+            args.extend(["--conversation", self.agy_conversation_id])
 
-        prompt = self._compact_context() + text
-        args = [exe, "-p", prompt, "--output-format", "stream-json", "--model", model, "--yolo"]
-        self._proc = await _spawn_cli(args, cwd=str(gem_dir.parent))
+        self._proc = await _spawn_cli(args, cwd=cwd)
         assert self._proc.stdout
-        reply_chunks: list[str] = []
+        step_texts: dict[int, list[str]] = {}
+        emitted_chunks: list[str] = []
+        active_tool_steps: set[int] = set()
+        status_ok = True
+        err_msg: str | None = None
+
         async for raw_line in self._proc.stdout:
             line = raw_line.decode("utf-8", "replace").strip()
             if not line:
@@ -583,27 +601,89 @@ class ChatSession:
                 ev = json.loads(line)
             except ValueError:
                 continue
-            etype = str(ev.get("type") or "").lower()
-            if etype in ("message", "assistant", "content") and ev.get("role", "assistant") != "user":
-                txt = ev.get("content") or ev.get("text") or ""
-                if isinstance(txt, str) and txt:
-                    reply_chunks.append(txt)
-                    await self.hub.broadcast_panel({"type": "chat_assistant", "text": txt})
-            elif etype in ("tool_use", "tool_call"):
-                tname = str(ev.get("tool_name") or ev.get("name") or "").replace("claudio__", "")
-                await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": tname})
-            elif etype == "tool_result":
-                for art in _extract_typed_artifacts(ev.get("output") or ev.get("content")):
-                    await self.hub.emit_artifact(art)
-                await self.hub.broadcast_panel({"type": "chat_tool_done"})
+            etype = str(ev.get("event") or "").lower()
+            if ev.get("conversation_id"):
+                self.agy_conversation_id = str(ev["conversation_id"])
 
+            if etype == "step_update":
+                su = ev.get("step_update") or {}
+                if su.get("conversation_id"):
+                    self.agy_conversation_id = str(su["conversation_id"])
+                stype = str(su.get("step_type") or "").lower()
+                sstate = str(su.get("state") or "").upper()
+                sidx = int(su.get("step_index") or 0)
+
+                if stype == "tool":
+                    tinfo = su.get("tool_info") or {}
+                    raw_name = str(su.get("tool_name") or tinfo.get("name") or "")
+                    params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else None
+                    if raw_name == "call_mcp_tool" and params and params.get("ToolName"):
+                        short = str(params["ToolName"])
+                        tool_args = params.get("Arguments") if isinstance(params.get("Arguments"), dict) else None
+                    else:
+                        short = raw_name.replace("claudio-v2__", "").replace("mcp__claudio__", "").replace("claudio__", "")
+                        tool_args = params
+                    lbl = _tool_label(short or "tool", tool_args)
+                    if sstate == "ACTIVE" and sidx not in active_tool_steps:
+                        active_tool_steps.add(sidx)
+                        self._record_event({"kind": "tool", "label": lbl})
+                        await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": short, "label": lbl})
+                        await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": lbl})
+                    elif sstate == "DONE":
+                        if sidx not in active_tool_steps:
+                            active_tool_steps.add(sidx)
+                            self._record_event({"kind": "tool", "label": lbl})
+                            await self.hub.broadcast_panel({"type": "chat_tool_start", "tool": short, "label": lbl})
+                        out = tinfo.get("output")
+                        if out:
+                            for art in _extract_typed_artifacts(out):
+                                await self.hub.emit_artifact(art)
+                                self._record_event({"kind": "artifact", "artifact": art})
+                        dur_s = su.get("duration_seconds")
+                        await self.hub.broadcast_panel({"type": "chat_tool_done", "duration_s": round(float(dur_s), 1) if dur_s is not None else None})
+                        await self.hub.broadcast_panel({"type": "activity", "state": "running", "label": f"gemini/{model} · analisando resultado…"})
+
+                elif stype == "agent_response":
+                    delta = su.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        step_texts.setdefault(sidx, []).append(delta)
+                    if sstate == "DONE":
+                        chunk = "".join(step_texts.pop(sidx, [])).strip()
+                        if chunk:
+                            emitted_chunks.append(chunk)
+                            self._record_event({"kind": "assistant", "text": chunk})
+                            await self.hub.broadcast_panel({"type": "chat_assistant", "text": chunk})
+
+            elif etype == "result":
+                res_obj = ev.get("result") or {}
+                if res_obj.get("conversation_id"):
+                    self.agy_conversation_id = str(res_obj["conversation_id"])
+                status_ok = str(res_obj.get("status") or "SUCCESS").upper() == "SUCCESS"
+                if res_obj.get("error"):
+                    err_msg = str(res_obj["error"])
+                # Fallback if final text arrived only in result.response
+                resp_txt = str(res_obj.get("response") or "").strip()
+                if resp_txt and not emitted_chunks:
+                    emitted_chunks.append(resp_txt)
+                    self._record_event({"kind": "assistant", "text": resp_txt})
+                    await self.hub.broadcast_panel({"type": "chat_assistant", "text": resp_txt})
+
+        stderr_txt = ""
+        if self._proc.stderr:
+            stderr_txt = (await self._proc.stderr.read()).decode("utf-8", "replace").strip()
         rc = await self._proc.wait()
         self._proc = None
-        full_reply = "".join(reply_chunks).strip()
+
+        full_reply = "\n".join(emitted_chunks).strip()
+        if not full_reply and (rc != 0 or not status_ok):
+            msg = err_msg or stderr_txt[:300] or f"agy saiu com código {rc}"
+            await self.hub.broadcast_panel({"type": "chat_assistant", "text": f"Erro (gemini/{model}): {msg}"})
         if full_reply:
             self.history.append({"role": "assistant", "text": full_reply})
-        await self.hub.broadcast_panel({"type": "chat_done", "is_error": rc != 0})
-        return {"ok": rc == 0, "reply": full_reply, "provider": "gemini", "model": model}
+            self._save_state()
+        ok = rc == 0 and status_ok
+        await self.hub.broadcast_panel({"type": "chat_done", "is_error": not ok})
+        return {"ok": ok, "reply": full_reply, "provider": "gemini", "model": model, "conversation_id": self.agy_conversation_id}
 
     # ── 2b. Google Gemini API (fallback se preferir GEMINI_API_KEY) ──
 

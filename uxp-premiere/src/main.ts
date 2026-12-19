@@ -29,8 +29,10 @@ const DEFAULT_MODELS: Record<string, { id: string; label: string }[]> = {
     { id: "haiku", label: "Haiku (rápido)" },
   ],
   gemini: [
-    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+    { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (padrão)" },
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (rápido)" },
   ],
   openai: [
     { id: "gpt-4.1", label: "GPT-4.1" },
