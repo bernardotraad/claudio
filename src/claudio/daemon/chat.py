@@ -398,7 +398,8 @@ class ChatSession:
         live_bit = f" | {self._live_timeline_note}" if getattr(self, "_live_timeline_note", None) else ""
         return (
             f"[Premiere ao vivo] projeto={proj} | seq={seq} ({sz}) | playhead={ph} | sel={sel}{live_bit}\n"
-            f"(Monte direto no Premiere com premiere_build_sequence(mode='native') SEM XML para não duplicar clipes; use premiere_state(include_clips=True) para ler a timeline.)\n"
+            f"(Monte direto no Premiere com premiere_build_sequence(mode='native') SEM XML para não duplicar clipes; use premiere_state(include_clips=True) para ler a timeline. "
+            f"No modo nativo UXP, clipes verticais já vêm em pé da câmera -> rotation_deg=0 e só escala se 4K em timeline 1080p [50%]; clipes horizontais em timeline vertical 9:16 levam rotation_deg=90 + escala [50% em 4K→1080p, 100% em 1080p].)\n"
         )
 
     async def _run_tool_and_emit(self, name: str, args: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:

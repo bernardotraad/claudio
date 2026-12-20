@@ -531,6 +531,7 @@ async function loadChatHistory(project: string | null) {
 function connectPanelFeed() {
   panelWs = new WebSocket(`${DAEMON_WS}/ws/panel`);
   panelWs.onopen = () => {
+    setActivity(false);
     if (currentProject !== null || loadedChatProject === "__unloaded__") {
       loadChatHistory(currentProject);
     }

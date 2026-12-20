@@ -922,6 +922,16 @@ export class PremiereBridge {
     await readTrackKind("video", vCount);
     await readTrackKind("audio", aCount);
 
+    // Premiere's track.getTrackItems() can return clips in insertion order rather than chronological order;
+    // sort chronologically while preserving each clip's raw 0-based `clip_index` for premiere_ops.
+    clips.sort((a, b) => {
+      const ka = a.kind === "video" ? 0 : 1;
+      const kb = b.kind === "video" ? 0 : 1;
+      if (ka !== kb) return ka - kb;
+      if (a.track_index !== b.track_index) return a.track_index - b.track_index;
+      return a.tl_in_s - b.tl_in_s;
+    });
+
     const markers: Array<Record<string, any>> = [];
     if (ppro.Markers && typeof ppro.Markers.getMarkers === "function") {
       try {
@@ -1132,17 +1142,24 @@ export class PremiereBridge {
     const itemMap = await this.buildProjectItemMap(root);
 
     const clips = plan.clips || [];
+    const maxVideoIdx = Math.max(
+      1,
+      ...clips.filter((c) => c.kind !== "audio").map((c) => Number(c.track_index || 1))
+    );
     const maxAudioIdx = Math.max(
       2,
-      ...clips.map((c) => (c.kind === "audio" ? c.track_index : (c.audio_track_index ?? 0)))
+      ...clips.map((c) => (c.kind === "audio" ? Number(c.track_index || 1) : Number(c.audio_track_index ?? 0)))
     );
+    const scratchVideoTrack0 = maxVideoIdx + 1; // guaranteed empty scratch track for stripping video from audio-only J/L-cut clips
     const scratchAudioTrack0 = maxAudioIdx + 1; // guaranteed empty scratch track for stripping b-roll camera audio
 
     let placed = 0;
     let reusedCount = 0;
     let importedCount = 0;
     const touchedClipItems = new Set<any>();
+    const videoMT = ppro.Constants?.MediaType?.VIDEO ?? ppro.Constants?.MediaType?.ANY ?? 0;
     const audioMT = ppro.Constants?.MediaType?.AUDIO ?? ppro.Constants?.MediaType?.ANY ?? 0;
+    const anyMT = ppro.Constants?.MediaType?.ANY ?? 0;
 
     // 3. Place each clip using existing ProjectItem + exact source In/Out
     for (const c of clips) {
@@ -1153,43 +1170,82 @@ export class PremiereBridge {
       const clipItem = this.asClipItem(item) || item;
       const isAudio = c.kind === "audio";
       const isStill = c.kind === "still";
-      const vTrack0 = isAudio ? 0 : Math.max(0, Number(c.track_index || 1) - 1);
+      const vTrack0 = isAudio ? scratchVideoTrack0 : Math.max(0, Number(c.track_index || 1) - 1);
       const aTrack0 = isAudio
         ? Math.max(0, Number(c.track_index || 1) - 1)
         : c.with_audio
           ? Math.max(0, Number(c.audio_track_index || c.track_index || 1) - 1)
           : scratchAudioTrack0;
 
-      const tlInTick = await ppro.TickTime.createWithSeconds(Math.max(0, Number(c.tl_in_s || 0)));
-      const hasSrcTrim = !isStill && Number(c.src_out_s) > Number(c.src_in_s);
-      const srcInTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(c.src_in_s || 0))) : null;
-      const srcOutTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(c.src_out_s || 0))) : null;
+      const wantTlIn = Math.max(0, Number(c.tl_in_s || 0));
+      const wantTlOut = Math.max(wantTlIn, Number(c.tl_out_s || wantTlIn));
+      const wantSrcIn = Math.max(0, Number(c.src_in_s || 0));
+      const wantSrcOut = Math.max(wantSrcIn, Number(c.src_out_s || wantSrcIn));
 
+      const tlInTick = await ppro.TickTime.createWithSeconds(wantTlIn);
+      const hasSrcTrim = !isStill && wantSrcOut > wantSrcIn;
+      const srcInTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(wantSrcIn) : null;
+      const srcOutTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(wantSrcOut) : null;
+
+      // Transaction A (MUST commit BEFORE createOverwriteItemAction!):
+      // Premiere's createOverwriteItemAction snapshots ProjectItem In/Out before a same-transaction
+      // createSetInOutPointsAction commits, causing untrimmed src=0 overwrites and holes.
+      if (hasSrcTrim && srcInTick && srcOutTick) {
+        let setViaAction = false;
+        if (
+          typeof clipItem.createSetInOutPointsAction === "function" ||
+          typeof clipItem.createSetInPointAction === "function"
+        ) {
+          project.lockedAccess(() => {
+            project.executeTransaction((compound: any) => {
+              if (typeof clipItem.createSetInOutPointsAction === "function") {
+                try {
+                  compound.addAction(clipItem.createSetInOutPointsAction(srcInTick, srcOutTick));
+                } catch {
+                  compound.addAction(clipItem.createSetInOutPointsAction(srcInTick, srcOutTick, anyMT));
+                }
+                touchedClipItems.add(clipItem);
+                setViaAction = true;
+              } else {
+                if (typeof clipItem.createSetInPointAction === "function") {
+                  compound.addAction(clipItem.createSetInPointAction(srcInTick));
+                  touchedClipItems.add(clipItem);
+                  setViaAction = true;
+                }
+                if (typeof clipItem.createSetOutPointAction === "function") {
+                  compound.addAction(clipItem.createSetOutPointAction(srcOutTick));
+                  touchedClipItems.add(clipItem);
+                  setViaAction = true;
+                }
+              }
+            }, `Cláudio: Marcar In/Out`);
+          });
+        }
+        if (!setViaAction) {
+          if (typeof clipItem.setInPoint === "function") {
+            await clipItem.setInPoint(srcInTick);
+            touchedClipItems.add(clipItem);
+          }
+          if (typeof clipItem.setOutPoint === "function") {
+            await clipItem.setOutPoint(srcOutTick);
+            touchedClipItems.add(clipItem);
+          }
+        }
+      }
+
+      // Transaction B: Overwrite onto the target timeline position using the freshly committed In/Out
       project.lockedAccess(() => {
         project.executeTransaction((compound: any) => {
-          if (hasSrcTrim && srcInTick && srcOutTick) {
-            if (typeof clipItem.createSetInOutPointsAction === "function") {
-              compound.addAction(clipItem.createSetInOutPointsAction(srcInTick, srcOutTick));
-              touchedClipItems.add(clipItem);
-            } else {
-              if (typeof clipItem.createSetInPointAction === "function") {
-                compound.addAction(clipItem.createSetInPointAction(srcInTick));
-                touchedClipItems.add(clipItem);
-              }
-              if (typeof clipItem.createSetOutPointAction === "function") {
-                compound.addAction(clipItem.createSetOutPointAction(srcOutTick));
-                touchedClipItems.add(clipItem);
-              }
-            }
-          }
           compound.addAction(editor.createOverwriteItemAction(item, tlInTick, vTrack0, aTrack0));
         }, `Cláudio: ${seqName}`);
       });
       placed++;
 
-      // Strip unwanted linked camera audio for video-only / b-roll clips
+      // Strip unwanted linked stream on scratch tracks:
+      // - video-only / b-roll clips strip linked camera audio from scratchAudioTrack0
+      // - audio-only clips (e.g. J/L-cut from MP4) strip linked video from scratchVideoTrack0
       if (!isAudio && !isStill && !c.with_audio && editor.createRemoveItemsAction) {
-        const strayAudio = await this.findTrackItemNear(seq, "audio", scratchAudioTrack0, Number(c.tl_in_s || 0));
+        const strayAudio = await this.findTrackItemNear(seq, "audio", scratchAudioTrack0, wantTlIn);
         if (strayAudio) {
           project.lockedAccess(() => {
             project.executeTransaction((compound: any) => {
@@ -1198,18 +1254,79 @@ export class PremiereBridge {
             }, `Cláudio: Remover áudio de b-roll`);
           });
         }
+      } else if (isAudio && editor.createRemoveItemsAction) {
+        const strayVideo = await this.findTrackItemNear(seq, "video", scratchVideoTrack0, wantTlIn);
+        if (strayVideo) {
+          project.lockedAccess(() => {
+            project.executeTransaction((compound: any) => {
+              const sel = this.createSingleItemSelection(strayVideo);
+              compound.addAction(editor.createRemoveItemsAction(sel, false, videoMT, false));
+            }, `Cláudio: Remover vídeo de faixa só-áudio`);
+          });
+        }
       }
 
-      // Post-placement adjustments on the placed TrackItem (still end time, disabled, motion, volume)
-      const placedItem = await this.findTrackItemNear(seq, isAudio ? "audio" : "video", isAudio ? aTrack0 : vTrack0, Number(c.tl_in_s || 0));
+      // Post-placement verification & adjustments on the placed TrackItem
+      const placedItem = await this.findTrackItemNear(seq, isAudio ? "audio" : "video", isAudio ? aTrack0 : vTrack0, wantTlIn);
       if (placedItem) {
+        // Safety net: verify placed clip's source In and timeline End match the plan (guards against
+        // Premiere ignoring ProjectItem In/Out on certain audio/media formats or overshooting next clip).
+        let needEndTrim = isStill && wantTlOut > wantTlIn;
+        if (hasSrcTrim && wantTlOut > wantTlIn) {
+          const curEnd = placedItem.getEndTime ? await placedItem.getEndTime() : placedItem.end;
+          const curIn = placedItem.getInPoint ? await placedItem.getInPoint() : null;
+          const actualEnd = Number(curEnd?.seconds ?? wantTlOut);
+          const actualIn = curIn != null ? Number(curIn?.seconds ?? wantSrcIn) : wantSrcIn;
+
+          if (
+            Math.abs(actualIn - wantSrcIn) > 0.08 &&
+            typeof placedItem.createSetInPointAction === "function" &&
+            typeof placedItem.createMoveAction === "function" &&
+            typeof placedItem.createSetEndAction === "function"
+          ) {
+            // Two-step TrackItem slip/trim fallback if ProjectItem In/Out was ignored
+            const wantDur = wantTlOut - wantTlIn;
+            const curStart = placedItem.getStartTime ? await placedItem.getStartTime() : placedItem.start;
+            const curStartS = Number(curStart?.seconds ?? wantTlIn);
+            const fallbackEndTick = await ppro.TickTime.createWithSeconds(curStartS + Math.max(wantSrcOut, wantSrcIn + wantDur));
+            const fallbackInTick = await ppro.TickTime.createWithSeconds(wantSrcIn);
+            project.lockedAccess(() => {
+              project.executeTransaction((compound: any) => {
+                compound.addAction(placedItem.createSetEndAction(fallbackEndTick));
+              }, `Cláudio: Ajustar margem de clipe`);
+            });
+            project.lockedAccess(() => {
+              project.executeTransaction((compound: any) => {
+                compound.addAction(placedItem.createSetInPointAction(fallbackInTick));
+              }, `Cláudio: Ajustar ponto In do clipe`);
+            });
+            const afterInStart = placedItem.getStartTime ? await placedItem.getStartTime() : placedItem.start;
+            const deltaS = wantTlIn - Number(afterInStart?.seconds ?? wantTlIn);
+            const deltaTick = await ppro.TickTime.createWithSeconds(deltaS);
+            const exactOutTick = await ppro.TickTime.createWithSeconds(wantTlOut);
+            project.lockedAccess(() => {
+              project.executeTransaction((compound: any) => {
+                if (Math.abs(deltaS) > 0.005) compound.addAction(placedItem.createMoveAction(deltaTick));
+              }, `Cláudio: Reposicionar clipe`);
+            });
+            project.lockedAccess(() => {
+              project.executeTransaction((compound: any) => {
+                compound.addAction(placedItem.createSetEndAction(exactOutTick));
+              }, `Cláudio: Cravar duração do clipe`);
+            });
+            needEndTrim = false;
+          } else if (Math.abs(actualEnd - wantTlOut) > 0.04) {
+            needEndTrim = true;
+          }
+        }
+
         const postParams: Array<{ param: any; value: any }> = [];
         let volParam: any = null;
         let volLevel: number | null = null;
         let volWasTV = false;
         const volKfs: Array<{ tick: any; level: number }> = [];
-        const stillEndTick = isStill && Number(c.tl_out_s) > Number(c.tl_in_s)
-          ? await ppro.TickTime.createWithSeconds(Number(c.tl_out_s))
+        const endTrimTick = needEndTrim && wantTlOut > wantTlIn
+          ? await ppro.TickTime.createWithSeconds(wantTlOut)
           : null;
 
         if (!isAudio) {
@@ -1252,11 +1369,11 @@ export class PremiereBridge {
         }
 
         const needDisable = c.enabled === false && typeof placedItem.createSetDisabledAction === "function";
-        if (stillEndTick || needDisable || postParams.length > 0 || volKfs.length > 0 || volLevel !== null) {
+        if (endTrimTick || needDisable || postParams.length > 0 || volKfs.length > 0 || volLevel !== null) {
           project.lockedAccess(() => {
             project.executeTransaction((compound: any) => {
-              if (stillEndTick && typeof placedItem.createSetEndAction === "function") {
-                compound.addAction(placedItem.createSetEndAction(stillEndTick));
+              if (endTrimTick && typeof placedItem.createSetEndAction === "function") {
+                compound.addAction(placedItem.createSetEndAction(endTrimTick));
               }
               if (needDisable) {
                 compound.addAction(placedItem.createSetDisabledAction(true));
@@ -1305,6 +1422,32 @@ export class PremiereBridge {
       });
     }
 
+    // 5. Post-build V1 gap audit so callers know immediately whether the spine is 100% gapless
+    const v1Gaps: Array<{ from_s: number; to_s: number; gap_s: number }> = [];
+    try {
+      const v1Items = await this.getTrackItems(seq, "video", 0);
+      const spans: Array<{ s: number; e: number }> = [];
+      for (const it of v1Items) {
+        const st = it.getStartTime ? await it.getStartTime() : it.start;
+        const en = it.getEndTime ? await it.getEndTime() : it.end;
+        spans.push({ s: Number(st?.seconds ?? 0), e: Number(en?.seconds ?? 0) });
+      }
+      spans.sort((a, b) => a.s - b.s);
+      let cursor = 0;
+      for (const sp of spans) {
+        if (sp.s - cursor > 0.05) {
+          v1Gaps.push({
+            from_s: Math.round(cursor * 1000) / 1000,
+            to_s: Math.round(sp.s * 1000) / 1000,
+            gap_s: Math.round((sp.s - cursor) * 1000) / 1000,
+          });
+        }
+        if (sp.e > cursor) cursor = sp.e;
+      }
+    } catch {
+      /* optional audit */
+    }
+
     return {
       ok: true,
       mode: "native_uxp",
@@ -1314,6 +1457,7 @@ export class PremiereBridge {
       reused_from_project: reusedCount,
       newly_imported: importedCount,
       markers: markerTicks.length,
+      v1_gaps: v1Gaps,
       notes,
     };
   }

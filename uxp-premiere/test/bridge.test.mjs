@@ -391,3 +391,131 @@ test("buildSequence reuses clips in nested bins with zero imports, trims In/Out,
   assert.equal(tl.clips[0].tl_in_s, 0.0);
   assert.equal(tl.clips[0].src_in_s, 2.0);
 });
+
+test("buildSequence commits In/Out in a separate transaction BEFORE overwrite and isolates audio-only J-cuts from V1", async () => {
+  const { ppro } = makeMockPremiere();
+  const txHistory = [];
+  const placedByVideoTrack = new Map();
+  const placedByAudioTrack = new Map();
+  const getList = (map, idx) => {
+    if (!map.has(idx)) map.set(idx, []);
+    return map.get(idx);
+  };
+
+  let curClipIn = 0;
+  let curClipOut = 10;
+  const clipA = {
+    name: "BER_5936.MP4",
+    getMediaFilePath: async () => "/job/VIDEOS/BER_5936.MP4",
+    createSetInOutPointsAction: (i, o) => ({ kind: "set_in_out", in_s: i.seconds, out_s: o.seconds }),
+    createClearInOutPointsAction: () => ({ kind: "clear_in_out" }),
+  };
+
+  ppro.FolderItem = { cast: (it) => (it && it._isFolder ? it : null) };
+  ppro.ClipProjectItem = { cast: (it) => (it && it.getMediaFilePath ? it : null) };
+
+  const project = await ppro.Project.getActiveProject();
+  const seq = await project.getActiveSequence();
+  project.getRootItem = async () => ({ _isFolder: true, getItems: async () => [clipA] });
+  // Simulate real Premiere behavior: In/Out only takes effect AFTER its transaction commits!
+  project.executeTransaction = (fn, label) => {
+    const batch = [];
+    fn({ addAction: (a) => batch.push(a) });
+    txHistory.push({ label, actions: batch });
+    for (const act of batch) {
+      if (act.kind === "set_in_out") {
+        curClipIn = act.in_s;
+        curClipOut = act.out_s;
+      } else if (act.kind === "clear_in_out") {
+        curClipIn = 0;
+        curClipOut = 10;
+      } else if (act.kind === "remove") {
+        for (const rm of act.items) {
+          for (const list of [...placedByVideoTrack.values(), ...placedByAudioTrack.values()]) {
+            const idx = list.indexOf(rm);
+            if (idx >= 0) list.splice(idx, 1);
+          }
+        }
+      }
+    }
+  };
+
+  seq.getVideoTrackCount = async () => 4;
+  seq.getAudioTrackCount = async () => 4;
+  seq.getVideoTrack = async (idx) => ({ getTrackItems: async () => getList(placedByVideoTrack, idx) });
+  seq.getAudioTrack = async (idx) => ({ getTrackItems: async () => getList(placedByAudioTrack, idx) });
+
+  ppro.SequenceEditor.getEditor = async () => ({
+    createOverwriteItemAction: (item, time, vTrack, aTrack) => {
+      // Snapshot the ALREADY-COMMITTED In/Out at action-creation time (exactly like real Premiere!)
+      const snapIn = curClipIn;
+      const snapOut = curClipOut;
+      const dur = Math.max(0.1, snapOut - snapIn);
+      const makeTI = () => ({
+        name: item.name,
+        getStartTime: async () => ({ seconds: time.seconds }),
+        getEndTime: async () => ({ seconds: time.seconds + dur }),
+        getInPoint: async () => ({ seconds: snapIn }),
+        getOutPoint: async () => ({ seconds: snapOut }),
+        getProjectItem: async () => item,
+        isDisabled: async () => false,
+        getComponentChain: async () => ({ getComponentCount: () => 0, getComponentAtIndex: () => null }),
+      });
+      getList(placedByVideoTrack, vTrack).push(makeTI());
+      getList(placedByAudioTrack, aTrack).push(makeTI());
+      return { kind: "overwrite", vTrack, aTrack, snapIn, snapOut };
+    },
+    createRemoveItemsAction: (sel, ripple, mediaType, shift) => ({
+      kind: "remove",
+      items: [...sel.items],
+      ripple,
+      mediaType,
+      shift,
+    }),
+  });
+
+  const bridge = new PremiereBridge(ppro);
+  const res = await bridge.handleRpc("buildSequence", {
+    name: "J-Cut Test",
+    target: "active",
+    clips: [
+      {
+        kind: "video",
+        path: "/job/VIDEOS/BER_5936.MP4",
+        track_index: 1,
+        tl_in_s: 0.0,
+        tl_out_s: 2.0,
+        src_in_s: 3.0,
+        src_out_s: 5.0,
+        with_audio: false,
+      },
+      {
+        kind: "audio",
+        path: "/job/VIDEOS/BER_5936.MP4",
+        track_index: 1,
+        tl_in_s: 1.5,
+        tl_out_s: 3.5,
+        src_in_s: 2.5,
+        src_out_s: 4.5,
+      },
+    ],
+  });
+
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.v1_gaps, []);
+
+  // Verify set_in_out and overwrite NEVER share the same transaction!
+  const setTxIdx = txHistory.findIndex((t) => t.actions.some((a) => a.kind === "set_in_out" && a.in_s === 3.0));
+  const owTxIdx = txHistory.findIndex((t) => t.actions.some((a) => a.kind === "overwrite" && a.vTrack === 0));
+  assert.ok(setTxIdx >= 0 && owTxIdx > setTxIdx, "set_in_out MUST commit in an earlier transaction than overwrite");
+  assert.equal(txHistory[owTxIdx].actions[0].snapIn, 3.0);
+  assert.equal(txHistory[owTxIdx].actions[0].snapOut, 5.0);
+
+  // Verify V1 has ONLY the video clip (standalone audio J-cut used scratch video track and stripped it!)
+  assert.equal(getList(placedByVideoTrack, 0).length, 1);
+  assert.equal(getList(placedByVideoTrack, 2).length, 0);
+  // Verify A1 has the J-cut audio with exact committed src_in=2.5..4.5, and scratch audio track is clean!
+  assert.equal(getList(placedByAudioTrack, 0).length, 1);
+  assert.equal((await getList(placedByAudioTrack, 0)[0].getInPoint()).seconds, 2.5);
+  assert.equal(getList(placedByAudioTrack, 3).length, 0);
+});

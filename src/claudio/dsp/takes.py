@@ -395,8 +395,20 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
     warns: list[str] = []
     t = 0
     amb_db = float(edit.get("ambient_db", -16.0))
+    default_rot_h = bool(edit.get("rotate_horizontal", H > W))
     prev_audio_end: dict[int, int] = {}
     alt_items: list[tuple[int, int, dict[str, Any]]] = []
+
+    def _shot_rot_opts(spec: dict[str, Any]) -> tuple[float, bool]:
+        if "rotation_deg" in spec and spec["rotation_deg"] is not None:
+            return float(spec["rotation_deg"]), False
+        if "rotate_horizontal" in spec and spec["rotate_horizontal"] is not None:
+            return 0.0, bool(spec["rotate_horizontal"])
+        # If caller explicitly reframes horizontally (subject_x != 0.5), crop upright instead of rotating 90°
+        sx = spec.get("subject_x", spec.get("reframe_x"))
+        if sx is not None and abs(float(sx) - 0.5) > 1e-3:
+            return 0.0, False
+        return 0.0, default_rot_h
 
     for i, sh in enumerate(shots_spec, 1):
         info = get_info(sh["path"])
@@ -450,6 +462,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
         if "camera" in shot_meta and "camera_motion" not in shot_meta:
             shot_meta["camera_motion"] = shot_meta["camera"]
 
+        shot_rot, shot_rot_h = _shot_rot_opts(sh)
         vc = populate_clip_from_media(
             TimelineClip(
                 id=f"v1-{i}",
@@ -461,6 +474,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 tl_out_f=t + length,
                 src_in_s=round(src_in, 4),
                 src_out_s=round(src_out, 4),
+                rotation_deg=shot_rot,
                 fit_mode=sh.get("fit_mode", "cover"),
                 reframe=rf,
                 speed=float(sh.get("speed", 1.0)),
@@ -468,6 +482,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 meta=shot_meta,
             ),
             info, W, H,
+            rotate_horizontal=shot_rot_h,
         )
         clips.append(vc)
 
@@ -539,6 +554,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 subject_y=float(c.get("subject_y", c.get("reframe_y", 0.5))),
                 zoom=float(c.get("zoom", 1.0)),
             )
+            ov_rot, ov_rot_h = _shot_rot_opts(c)
             ov = populate_clip_from_media(
                 TimelineClip(
                     id=f"ov-{r_i}-{c_i}",
@@ -550,10 +566,12 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                     tl_out_f=end,
                     src_in_s=round(cin, 4),
                     src_out_s=round(cin + (end - pos) / F, 4),
+                    rotation_deg=ov_rot,
                     fit_mode=c.get("fit_mode", "cover"),
                     reframe=rf,
                 ),
                 info, W, H,
+                rotate_horizontal=ov_rot_h,
             )
             clips.append(ov)
             pos = end
@@ -623,6 +641,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 lane = len(alt_lanes)
                 alt_lanes.append(0)
             alt_lanes[lane] = at_in + alen
+            alt_rot, alt_rot_h = _shot_rot_opts(alt)
             ac = populate_clip_from_media(
                 TimelineClip(
                     id=f"alt-{a_idx}",
@@ -634,6 +653,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                     tl_out_f=at_in + alen,
                     src_in_s=round(acin, 4),
                     src_out_s=round(acin + alen / F, 4),
+                    rotation_deg=alt_rot,
                     fit_mode=alt.get("fit_mode", "cover"),
                     reframe=Reframe(
                         subject_x=float(alt.get("subject_x", 0.5)),
@@ -645,6 +665,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                     meta={"alternate": True, "why": str(alt.get("why") or "opção alternativa")},
                 ),
                 ainfo, W, H,
+                rotate_horizontal=alt_rot_h,
             )
             clips.append(ac)
             markers.append(Marker(

@@ -1,7 +1,16 @@
 """Tests for zero-XML native Premiere UXP timeline build & read conversion."""
 from __future__ import annotations
 
-from claudio.timeline.ir import AudioKeyframe, AudioSettings, Marker, TimelineClip, TimelineIR, Transform
+from claudio.media.probe import MediaInfo
+from claudio.timeline.ir import (
+    AudioKeyframe,
+    AudioSettings,
+    Marker,
+    TimelineClip,
+    TimelineIR,
+    Transform,
+    populate_clip_from_media,
+)
 from claudio.timeline.uxp_bridge import ir_to_uxp_plan, uxp_timeline_to_ir
 
 
@@ -85,3 +94,104 @@ def test_uxp_timeline_to_ir_roundtrip():
     assert len(ir.audio_clips()) == 1
     assert len(ir.markers) == 1
     assert ir.duration_s > 9.9
+
+
+def _fake_info(name: str, *, width: int, height: int, raw_w: int, raw_h: int, rotation: int = 0, is_still: bool = False) -> MediaInfo:
+    return MediaInfo(
+        clip_id=f"cid-{name}",
+        path=f"/job/VIDEOS/{name}",
+        nle_path=f"/job/VIDEOS/{name}",
+        name=name,
+        size_bytes=1024,
+        mtime_ns=1,
+        duration=0.0 if is_still else 10.0,
+        has_video=True,
+        is_still=is_still,
+        fps="60000/1001" if not is_still else None,
+        width=width,
+        height=height,
+        raw_width=raw_w,
+        raw_height=raw_h,
+        rotation=rotation,
+    )
+
+
+def test_native_rotation_and_scale_rules_for_vertical_timeline():
+    # 1. 4K vertical clip shot vertically (MP4 rotation=90 -> Premiere already shows it upright 2160x3840)
+    #    -> NO rotation (0°), scale 50% for 1080x1920 timeline!
+    v4k = populate_clip_from_media(
+        TimelineClip(id="v1", name="BER_5833.MP4", path="/job/VIDEOS/BER_5833.MP4", tl_in_f=0, tl_out_f=24),
+        _fake_info("BER_5833.MP4", width=2160, height=3840, raw_w=3840, raw_h=2160, rotation=90),
+        1080, 1920,
+        rotate_horizontal=True,
+    )
+    assert v4k.rotation_deg == 0.0
+    assert v4k.transform is not None
+    assert v4k.transform.rotation_deg == 0.0
+    assert v4k.transform.scale_pct == 50.0
+
+    # 2. 1080p vertical clip shot vertically -> NO rotation (0°), scale 100%
+    v1080 = populate_clip_from_media(
+        TimelineClip(id="v2", name="VERT_HD.MP4", path="/job/VIDEOS/VERT_HD.MP4", tl_in_f=24, tl_out_f=48),
+        _fake_info("VERT_HD.MP4", width=1080, height=1920, raw_w=1920, raw_h=1080, rotation=90),
+        1080, 1920,
+        rotate_horizontal=True,
+    )
+    assert v1080.rotation_deg == 0.0
+    assert v1080.transform is not None
+    assert v1080.transform.rotation_deg == 0.0
+    assert v1080.transform.scale_pct == 100.0
+
+    # 3. 4K horizontal clip (3840x2160, rotation=0) on 1080x1920 vertical timeline
+    #    -> rotation 90° + scale 50% (rotated 2160x3840 fills 1080x1920 cleanly!)
+    h4k = populate_clip_from_media(
+        TimelineClip(id="v3", name="BER_6473.MP4", path="/job/VIDEOS/BER_6473.MP4", tl_in_f=48, tl_out_f=72),
+        _fake_info("BER_6473.MP4", width=3840, height=2160, raw_w=3840, raw_h=2160, rotation=0),
+        1080, 1920,
+        rotate_horizontal=True,
+    )
+    assert h4k.rotation_deg == 90.0
+    assert h4k.transform is not None
+    assert h4k.transform.rotation_deg == 90.0
+    assert h4k.transform.scale_pct == 50.0
+
+    # 4. 1080p horizontal clip (1920x1080, rotation=0) on 1080x1920 vertical timeline
+    #    -> rotation 90° + scale 100%
+    h1080 = populate_clip_from_media(
+        TimelineClip(id="v4", name="HORIZ_HD.MP4", path="/job/VIDEOS/HORIZ_HD.MP4", tl_in_f=72, tl_out_f=96),
+        _fake_info("HORIZ_HD.MP4", width=1920, height=1080, raw_w=1920, raw_h=1080, rotation=0),
+        1080, 1920,
+        rotate_horizontal=True,
+    )
+    assert h1080.rotation_deg == 90.0
+    assert h1080.transform is not None
+    assert h1080.transform.rotation_deg == 90.0
+    assert h1080.transform.scale_pct == 100.0
+
+    # 5. Horizontal clip with rotate_horizontal=False -> upright crop (0° rot, 88.89% scale)
+    h4k_crop = populate_clip_from_media(
+        TimelineClip(id="v5", name="TALK.MP4", path="/job/VIDEOS/TALK.MP4", tl_in_f=96, tl_out_f=120),
+        _fake_info("TALK.MP4", width=3840, height=2160, raw_w=3840, raw_h=2160, rotation=0),
+        1080, 1920,
+        rotate_horizontal=False,
+    )
+    assert h4k_crop.rotation_deg == 0.0
+    assert h4k_crop.transform is not None
+    assert abs(h4k_crop.transform.scale_pct - 88.89) < 0.05
+
+    # 6. Wide still/logo is NEVER auto-rotated even when rotate_horizontal=True
+    logo = populate_clip_from_media(
+        TimelineClip(id="s1", name="LOGO.png", path="/job/LOGO.png", kind="still", track_index=2, tl_in_f=0, tl_out_f=72, fit_mode="contain"),
+        _fake_info("LOGO.png", width=2000, height=1000, raw_w=2000, raw_h=1000, is_still=True),
+        1080, 1920,
+        rotate_horizontal=True,
+    )
+    assert logo.rotation_deg == 0.0
+    assert logo.transform is not None
+    assert logo.transform.rotation_deg == 0.0
+
+    # Verify UXP native plan carries the exact resolved values
+    ir = TimelineIR(name="Test", width=1080, height=1920, fps="24000/1001", clips=[v4k, h4k])
+    plan = ir_to_uxp_plan(ir, target="active")
+    assert plan["clips"][0]["rotation_deg"] == 0.0 and plan["clips"][0]["scale_pct"] == 50.0
+    assert plan["clips"][1]["rotation_deg"] == 90.0 and plan["clips"][1]["scale_pct"] == 50.0

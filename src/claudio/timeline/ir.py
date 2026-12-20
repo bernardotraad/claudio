@@ -268,15 +268,41 @@ def populate_clip_from_media(
     info: MediaInfo,
     seq_w: int,
     seq_h: int,
+    *,
+    rotate_horizontal: bool = False,
 ) -> TimelineClip:
-    """Fill missing technical fields and resolve Transform on a TimelineClip from MediaInfo."""
+    """Fill missing technical fields and resolve Transform on a TimelineClip from MediaInfo.
+
+    Native Premiere Pro rules:
+    - Vertical camera clips (even if encoded 3840x2160 with MP4 rotation=90) are already displayed
+      upright (2160x3840) by Premiere -> `rotation_deg = 0.0`, only scale (e.g. 50% for 4K -> 1080p).
+    - Horizontal video clips (`ow > oh`) on a vertical sequence (`seq_h > seq_w`) when
+      `rotate_horizontal=True` get `rotation_deg = 90.0` plus matching rotated scale
+      (e.g. 50% for 4K 3840x2160 -> 1080x1920, 100% for 1080p 1920x1080 -> 1080x1920).
+    - Still images (`kind == "still"`) are never auto-rotated.
+    """
     ow, oh = info.oriented_size
-    rot = clip.rotation_deg if clip.rotation_deg else float(info.user_rotation)
+    explicit_rot = clip.rotation_deg
+    if explicit_rot:
+        rot = float(explicit_rot)
+    elif info.user_rotation:
+        rot = float(info.user_rotation)
+    elif rotate_horizontal and clip.kind == "video" and ow > oh and seq_h > seq_w:
+        rot = 90.0
+    else:
+        rot = 0.0
+
+    # If `rot` is an extra 90/270° rotation NOT already baked into `info.oriented_size` (via user_rotation),
+    # swap effective dimensions so cover/contain scale fits the rotated frame (e.g. 4K horizontal -> 50%).
+    eff_w, eff_h = ow, oh
+    if abs(rot) % 180 == 90 and not (abs(info.user_rotation) % 180 == 90 and abs(rot - info.user_rotation) < 0.05):
+        eff_w, eff_h = oh, ow
+
     tf = clip.transform
-    if tf is None and clip.kind in ("video", "still") and ow > 0 and oh > 0:
+    if tf is None and clip.kind in ("video", "still") and eff_w > 0 and eff_h > 0:
         tf = resolve_transform(
-            ow=ow,
-            oh=oh,
+            ow=eff_w,
+            oh=eff_h,
             raw_w=info.raw_width or info.width,
             raw_h=info.raw_height or info.height,
             seq_w=seq_w,
