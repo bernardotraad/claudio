@@ -19,6 +19,8 @@ def cmd_doctor() -> int:
         "ffprobe": shutil.which("ffprobe"),
         "node": shutil.which("node"),
         "claude_cli": shutil.which("claude"),
+        "agy_cli": shutil.which("agy"),
+        "codex_cli": shutil.which("codex"),
         "profile_nle": config.load_profile().nle,
         "clients_dir": str(config.clients_dir()),
         "recipes_count": len(recipes.listing()),
