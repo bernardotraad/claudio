@@ -126,11 +126,12 @@ export class PremiereBridge {
         /* ignore selection read errors */
       }
     }
+    const fpsInfo = await this.readSequenceFps(seq);
     return {
       project: project.path || null,
       sequence: seq.name || null,
       frame_size: frameSize ? `${frameSize.width}x${frameSize.height}` : null,
-      fps: seq.timebase ? String(seq.timebase) : null,
+      fps: fpsInfo.fps != null ? String(fpsInfo.fps) : fpsInfo.timebase,
       playhead_s: Number(pos?.seconds ?? 0),
       video_tracks: Number(vCount),
       audio_tracks: Number(aCount),
@@ -138,6 +139,75 @@ export class PremiereBridge {
       selection: sel,
       ...(sequences ? { sequences } : {}),
     };
+  }
+
+  private parseFpsValue(raw: any): { fps: number | null; timebase: string | null } {
+    if (raw == null) return { fps: null, timebase: null };
+    if (typeof raw === "object") {
+      if (Number.isFinite(Number(raw.value)) && Number(raw.value) > 0 && Number(raw.value) <= 240) {
+        const v = Math.round(Number(raw.value) * 1000) / 1000;
+        const tpf = raw.ticksPerFrame != null ? String(raw.ticksPerFrame) : null;
+        return { fps: v, timebase: tpf };
+      }
+      if (raw.ticksPerFrame != null) {
+        return this.parseFpsValue(raw.ticksPerFrame);
+      }
+      if (raw.ticks != null) {
+        return this.parseFpsValue(raw.ticks);
+      }
+      if (raw.seconds != null && Number(raw.seconds) > 0) {
+        const v = Math.round((1 / Number(raw.seconds)) * 1000) / 1000;
+        if (v > 0 && v <= 240) return { fps: v, timebase: String(raw.seconds) };
+      }
+      return { fps: null, timebase: null };
+    }
+    const str = String(raw).trim();
+    if (!str) return { fps: null, timebase: null };
+    const tb = Number(str);
+    if (Number.isFinite(tb) && tb > 1e8) {
+      // Premiere ticks per frame (254,016,000,000 ticks/sec)
+      return { fps: Math.round((254016000000 / tb) * 1000) / 1000, timebase: str };
+    }
+    if (str.includes("/")) {
+      const [a, b] = str.split("/").map(Number);
+      if (a > 0 && b > 0) return { fps: Math.round((a / b) * 1000) / 1000, timebase: str };
+    }
+    if (Number.isFinite(tb) && tb > 0 && tb <= 240) {
+      return { fps: Math.round(tb * 1000) / 1000, timebase: str };
+    }
+    return { fps: null, timebase: str };
+  }
+
+  private async readSequenceFps(seq: any): Promise<{ fps: number | null; timebase: string | null; fps_source: string }> {
+    // 1. Official Premiere Pro 25.6+ UXP async method: seq.getTimebase() -> Promise<string> (ticks/frame)
+    if (typeof seq?.getTimebase === "function") {
+      try {
+        const parsed = this.parseFpsValue(await seq.getTimebase());
+        if (parsed.fps != null) return { ...parsed, fps_source: "seq.getTimebase" };
+      } catch { /* try next */ }
+    }
+    // 2. Official Premiere Pro 25.6+ UXP SequenceSettings: seq.getSettings().getVideoFrameRate()
+    if (typeof seq?.getSettings === "function") {
+      try {
+        const settings = await seq.getSettings();
+        const fr = typeof settings?.getVideoFrameRate === "function"
+          ? await settings.getVideoFrameRate()
+          : (settings?.videoFrameRate ?? settings?.videoFrameRateTicks ?? settings?.timebase);
+        const parsed = this.parseFpsValue(fr);
+        if (parsed.fps != null) return { ...parsed, fps_source: "seq.getSettings" };
+      } catch { /* try next */ }
+    }
+    // 3. Legacy/mock direct property fallback
+    if (seq?.timebase != null) {
+      const parsed = this.parseFpsValue(seq.timebase);
+      if (parsed.fps != null) return { ...parsed, fps_source: "seq.timebase" };
+    }
+    if (seq?.videoFrameRate != null) {
+      const parsed = this.parseFpsValue(seq.videoFrameRate);
+      if (parsed.fps != null) return { ...parsed, fps_source: "seq.videoFrameRate" };
+    }
+    // Never silently lie with 24.0 — return null so callers know FPS was not exposed by Premiere
+    return { fps: null, timebase: null, fps_source: "unknown" };
   }
 
   private async listSequencesFromProject(project: any, activeSeq?: any): Promise<SequenceSummary[]> {
@@ -954,18 +1024,7 @@ export class PremiereBridge {
       }
     }
 
-    let fps = 24.0;
-    if (seq.timebase) {
-      const tb = Number(seq.timebase);
-      if (Number.isFinite(tb) && tb > 1e9) {
-        fps = Math.round((254016000000 / tb) * 1000) / 1000;
-      } else if (typeof seq.timebase === "string" && seq.timebase.includes("/")) {
-        const [a, b] = seq.timebase.split("/").map(Number);
-        if (a > 0 && b > 0) fps = Math.round((a / b) * 1000) / 1000;
-      } else if (Number.isFinite(tb) && tb > 0 && tb <= 240) {
-        fps = tb;
-      }
-    }
+    const fpsInfo = await this.readSequenceFps(seq);
 
     return {
       project: project.path || null,
@@ -973,8 +1032,9 @@ export class PremiereBridge {
       guid: String(seq.guid ?? ""),
       width: Number(frameSize?.width ?? 1920),
       height: Number(frameSize?.height ?? 1080),
-      fps,
-      timebase: seq.timebase ? String(seq.timebase) : null,
+      fps: fpsInfo.fps,
+      fps_source: fpsInfo.fps_source,
+      timebase: fpsInfo.timebase,
       playhead_s: Number(pos?.seconds ?? 0),
       video_tracks: vCount,
       audio_tracks: aCount,

@@ -124,14 +124,61 @@ def ir_to_uxp_plan(
     }
 
 
+_STANDARD_RATES: tuple[tuple[str, float], ...] = (
+    ("24000/1001", 24000 / 1001),
+    ("24", 24.0),
+    ("25", 25.0),
+    ("30000/1001", 30000 / 1001),
+    ("30", 30.0),
+    ("50", 50.0),
+    ("60000/1001", 60000 / 1001),
+    ("60", 60.0),
+)
+
+
+def _infer_fps_from_clips(clips: list[dict[str, Any]]) -> str | None:
+    """Infer exact standard sequence FPS from cut timestamps when Premiere omits timebase."""
+    pts: list[float] = []
+    for c in clips:
+        for k in ("tl_in_s", "tl_out_s"):
+            v = c.get(k)
+            if v is not None and float(v) > 0.01:
+                pts.append(float(v))
+    if len(pts) < 2:
+        return None
+    best_rate: str | None = None
+    best_score = (-1.0, 1e9)
+    for label, rate in _STANDARD_RATES:
+        errs = [abs(t * rate - round(t * rate)) for t in pts]
+        on_grid = sum(1 for e in errs if e < 0.015) / len(errs)
+        mean_err = sum(errs) / len(errs)
+        # Prefer highest fraction of exact frame hits, breaking ties by lowest mean error (and preferring lower base rate over 2x harmonic when tied)
+        if on_grid > best_score[0] + 0.02 or (abs(on_grid - best_score[0]) <= 0.02 and mean_err < best_score[1] - 0.001):
+            best_score = (on_grid, mean_err)
+            best_rate = label
+    return best_rate if best_score[0] >= 0.9 else None
+
+
 def uxp_timeline_to_ir(data: dict[str, Any]) -> TimelineIR:
     """Convert a live Premiere `bridge.readTimeline()` snapshot directly into a TimelineIR (zero XML)."""
-    fps_val = float(data.get("fps") or 24.0)
-    fps = _fps_str(fps_val)
+    raw_fps = data.get("fps")
+    raw_clips = data.get("clips") or []
+    meta: dict[str, Any] = {}
+    if raw_fps is not None and float(raw_fps) > 0:
+        fps = _fps_str(float(raw_fps))
+    else:
+        inferred = _infer_fps_from_clips(raw_clips)
+        if inferred:
+            fps = inferred
+            meta["fps_inferred"] = True
+        else:
+            fps = "24000/1001"
+            meta["fps_inferred"] = True
+            meta["fps_warning"] = "Premiere não informou o FPS da sequência e não houve cortes suficientes para inferir; assumido 23.976 fps."
     F = float(Fraction(fps))
     clips: list[TimelineClip] = []
 
-    for idx, c in enumerate(data.get("clips") or []):
+    for idx, c in enumerate(raw_clips):
         kind = "audio" if c.get("kind") == "audio" else "video"
         raw_path = str(c.get("path") or "")
         local_p = config.local_path(raw_path) if raw_path else ""
@@ -173,4 +220,5 @@ def uxp_timeline_to_ir(data: dict[str, Any]) -> TimelineIR:
         fps=fps,
         clips=clips,
         markers=markers,
+        metadata=meta,
     )

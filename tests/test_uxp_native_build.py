@@ -195,3 +195,24 @@ def test_native_rotation_and_scale_rules_for_vertical_timeline():
     plan = ir_to_uxp_plan(ir, target="active")
     assert plan["clips"][0]["rotation_deg"] == 0.0 and plan["clips"][0]["scale_pct"] == 50.0
     assert plan["clips"][1]["rotation_deg"] == 90.0 and plan["clips"][1]["scale_pct"] == 50.0
+
+
+def test_uxp_timeline_to_ir_respects_25fps_and_infers_25fps_when_fps_null():
+    # Exact 25 fps cuts (0.04s per frame -> 1.04s=26f, 2.12s=53f, 3.36s=84f, 4.68s=117f — none are 24fps frames!)
+    clips_25 = [
+        {"kind": "video", "track_index": 1, "clip_index": 0, "name": "C1.mp4", "path": "/job/C1.mp4", "tl_in_s": 0.0, "tl_out_s": 1.04, "src_in_s": 0.0, "src_out_s": 1.04},
+        {"kind": "video", "track_index": 1, "clip_index": 1, "name": "C2.mp4", "path": "/job/C2.mp4", "tl_in_s": 1.04, "tl_out_s": 2.12, "src_in_s": 0.0, "src_out_s": 1.08},
+        {"kind": "video", "track_index": 1, "clip_index": 2, "name": "C3.mp4", "path": "/job/C3.mp4", "tl_in_s": 2.12, "tl_out_s": 3.36, "src_in_s": 0.0, "src_out_s": 1.24},
+        {"kind": "video", "track_index": 1, "clip_index": 3, "name": "C4.mp4", "path": "/job/C4.mp4", "tl_in_s": 3.36, "tl_out_s": 4.68, "src_in_s": 0.0, "src_out_s": 1.32},
+    ]
+    # Explicit fps=25 from UXP getTimebase()/getSettings()
+    ir_explicit = uxp_timeline_to_ir({"sequence": "Reggae 25", "width": 3840, "height": 2160, "fps": 25, "clips": clips_25})
+    assert ir_explicit.fps == "25"
+    assert ir_explicit.clips[0].tl_out_f == 26
+    assert ir_explicit.metadata == {}
+
+    # Fallback when fps is null: infers exact 25 fps from cut grid instead of silently assuming 24!
+    ir_inferred = uxp_timeline_to_ir({"sequence": "Reggae 25", "width": 3840, "height": 2160, "fps": None, "clips": clips_25})
+    assert ir_inferred.fps == "25"
+    assert ir_inferred.clips[0].tl_out_f == 26
+    assert ir_inferred.metadata.get("fps_inferred") is True

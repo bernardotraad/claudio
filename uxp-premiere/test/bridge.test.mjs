@@ -540,3 +540,34 @@ test("addCaptionTrack reports honest ok=false and track_created=false when Premi
   assert.equal(resWithApi.imported, true);
   assert.equal(resWithApi.track_created, true);
 });
+
+test("readTimeline and getState read 25 fps via UXP getTimebase() or getSettings().getVideoFrameRate() and never silently lie with 24", async () => {
+  const { ppro } = makeMockPremiere();
+  const project = await ppro.Project.getActiveProject();
+  const seq = await project.getActiveSequence();
+  delete seq.timebase;
+
+  const bridge = new PremiereBridge(ppro);
+
+  // 1. Missing timebase -> returns fps: null (never silently 24!)
+  const tlNull = await bridge.readTimeline();
+  assert.equal(tlNull.fps, null);
+  assert.equal(tlNull.fps_source, "unknown");
+
+  // 2. UXP async seq.getTimebase() returning Premiere ticks/frame for 25 fps (254016000000 / 25 = 10160640000)
+  seq.getTimebase = async () => "10160640000";
+  const tl25 = await bridge.readTimeline();
+  assert.equal(tl25.fps, 25);
+  assert.equal(tl25.fps_source, "seq.getTimebase");
+  const st25 = await bridge.getState();
+  assert.equal(st25.fps, "25");
+
+  // 3. UXP seq.getSettings().getVideoFrameRate() returning FrameRate object
+  delete seq.getTimebase;
+  seq.getSettings = async () => ({
+    getVideoFrameRate: () => ({ value: 25, ticksPerFrame: 10160640000 }),
+  });
+  const tlSettings = await bridge.readTimeline();
+  assert.equal(tlSettings.fps, 25);
+  assert.equal(tlSettings.fps_source, "seq.getSettings");
+});
