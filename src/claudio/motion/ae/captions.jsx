@@ -178,6 +178,12 @@
         return { comp: comp, controls: ['Texto', 'Tempos'].concat(extra).join(', ') };
     }
 
+    // Never touch a project the editor has open: report and leave After Effects as it is
+    if (app.project && (app.project.file || app.project.numItems > 0)) {
+        results.push({ name: '*', ok: false, error: 'há um projeto aberto no After Effects; salve, feche e tente de novo' });
+        done('"ae":' + q(app.version));
+        return;
+    }
     try {
         try { if (app.project) app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES); } catch (eP) {}
         app.beginSuppressDialogs();

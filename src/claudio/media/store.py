@@ -662,6 +662,10 @@ class JobStore:
                 (person_id, kind, name, json.dumps([round(float(v), 5) for v in centroid]), time.time()),
             )
 
+    def delete_person(self, person_id: str) -> None:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM people WHERE person_id = ?", (person_id,))
+
     def list_people(self, kind: str | None = None) -> list[dict[str, Any]]:
         q = "SELECT person_id, kind, name, embedding_json, updated_at FROM people"
         params: list[Any] = []

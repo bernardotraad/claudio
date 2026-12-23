@@ -4,7 +4,9 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import json
+import math
 import os
+import re
 import site
 import sys
 from pathlib import Path
@@ -24,7 +26,7 @@ def _norm_language(language: str | None) -> str | None:
     s = str(language).strip().lower()
     if not s or s == "auto":
         return None
-    return s
+    return re.split(r"[-_]", s)[0]  # "pt-BR" -> "pt": Whisper refuses regional codes
 
 
 def _nvidia_lib_dirs() -> list[Path]:
@@ -172,7 +174,7 @@ def words_in_range(
     out = []
     for w in words:
         mid = (w["s"] + w["e"]) / 2.0
-        if not (start_s <= mid <= end_s):
+        if not (start_s <= mid < end_s):
             continue
         if rms_db is not None and len(rms_db) and (w["s"] < start_s + 0.25 or w["e"] > end_s - 0.25):
             a = max(0, int(max(w["s"], start_s) / hop))
@@ -210,7 +212,7 @@ def transcribe_scribe(audio_path: str | Path, language: str | None = None) -> di
             "w": item["text"].strip(),
             "s": round(float(item["start"]), 3),
             "e": round(float(item["end"]), 3),
-            "p": round(float(item.get("logprob", 0.0)) + 1.0, 3) if "logprob" in item else 0.95,
+            "p": round(min(1.0, math.exp(float(item["logprob"]))), 3) if item.get("logprob") is not None else 0.95,
             "speaker": item.get("speaker_id"),
         }
         for item in data.get("words", [])

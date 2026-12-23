@@ -88,7 +88,9 @@ def embed_images(imgs: list[Image.Image], batch: int = 16) -> np.ndarray:
 
 def embed_text(query: str) -> np.ndarray:
     m = _sessions()
-    ids = m["tok"].encode(query).ids[:77]
+    ids = m["tok"].encode(query).ids
+    if len(ids) > 77:
+        ids = ids[:76] + ids[-1:]  # the end token is where CLIP reads the sentence
     e = m["text"].run(None, {"input_ids": np.array([ids], np.int64)})[0][0]
     return e / max(float(np.linalg.norm(e)), 1e-9)
 
@@ -146,8 +148,13 @@ def _rank(
     per_clip: int | None = None,
 ) -> list[dict[str, Any]]:
     hits: list[tuple[float, dict[str, Any], float, np.ndarray, list[float]]] = []
+    failed: list[Exception] = []
     for c in clips:
-        e = embed_clip(store, c)
+        try:
+            e = embed_clip(store, c)
+        except Exception as exc:  # one offline clip must not kill the whole search
+            failed.append(exc)
+            continue
         if not len(e["times"]):
             continue
         sim = e["emb"] @ q
@@ -156,6 +163,8 @@ def _rank(
             if skip and c["path"] == skip[0] and abs(t - skip[1]) < min_gap:
                 continue
             hits.append((float(sim[k]), c, t, sim, e["times"]))
+    if failed and len(failed) == len(clips):
+        raise failed[0]
     hits.sort(key=lambda h: -h[0])
     out: list[dict[str, Any]] = []
     for score, c, t, sim, times in hits:
@@ -176,8 +185,9 @@ def _rank(
             "nle_path": c["nle_path"],
             "peak": round(t, 2),
             "start": round(max(0.0, times[a] - THUMB_STEP / 2), 2),
-            "end": round(times[b] + THUMB_STEP / 2, 2),
+            "end": round(min(times[b] + THUMB_STEP / 2, c["info"].duration or float("inf")), 2),
             "score": round(score, 3),
+            "rotation": int(c["info"].user_rotation) % 360,
         })
         if len(out) >= top:
             break
@@ -220,7 +230,7 @@ def hits_board(hits: list[dict[str, Any]], width: int = 320) -> Image.Image | No
     tiles: list[Image.Image] = []
     for h in hits:
         try:
-            im = visual.grab(h["path"], h["peak"], width)
+            im = visual.grab(h["path"], h["peak"], width, h.get("rotation", 0))
         except Exception:
             continue
         dr = ImageDraw.Draw(im)

@@ -65,11 +65,9 @@ def ensure_daemon_token() -> str:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".token.tmp")
-        tmp.write_text(token + "\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        tmp.unlink(missing_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
         os.replace(tmp, path)
     except OSError:
         pass
@@ -168,10 +166,17 @@ def profile_folder(kind: str, job_root: str | Path) -> Path:
     return Path(local_path(str(job_root))).joinpath(*rel.split("/"))
 
 
+def slug(name: str) -> str:
+    """'Café do Zé' -> 'cafe-do-ze' (one key for the same name with or without accents, spaces or NFD)."""
+    s = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9_-]+", "-", s).strip("-")
+
+
 def job_of(path: str | Path) -> Path:
     """Resolve the job root from a .prproj or subfolder inside the job."""
     p = Path(local_path(str(path)))
-    d = p.parent if p.is_file() or p.suffix else p
+    # A folder called "Dr. Fulano" or "01. Casamento" has a "suffix" too: what is on disk wins
+    d = p if p.is_dir() else p.parent if p.is_file() or p.suffix else p
     prof = load_profile()
     proj_leaf = prof.pastas.projeto.split("/")[-1].lower()
     if d.name.startswith("#") or d.name.lower() == proj_leaf:

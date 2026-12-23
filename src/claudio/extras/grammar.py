@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from typing import Any, Callable
 
 from claudio.extras import ollama_wol
@@ -38,6 +39,51 @@ SMALL = {
 }
 
 ONE_SCHEMA = {"type": "object", "required": ["legenda"], "properties": {"legenda": {"type": "string"}}}
+
+
+UNITS = {w: k for k, w in enumerate((
+    "zero um dois tres quatro cinco seis sete oito nove dez onze doze treze quatorze quinze dezesseis dezessete dezoito dezenove").split())}
+UNITS |= {"uma": 1, "duas": 2, "catorze": 14}
+UNITS |= {w: 10 * k for k, w in enumerate("vinte trinta quarenta cinquenta sessenta setenta oitenta noventa".split(), 2)}
+UNITS |= {w: 100 * k for k, w in enumerate(
+    "cem duzentos trezentos quatrocentos quinhentos seiscentos setecentos oitocentos novecentos".split(), 1)}
+UNITS |= {"cento": 100, **{w[:-2] + "as": v for w, v in UNITS.items() if v >= 200}}
+SCALES = {"mil": 1e3, "milhao": 1e6, "milhoes": 1e6, "bilhao": 1e9, "bilhoes": 1e9}
+MONEY = {"r", "real", "reais", "de"}
+
+
+def numbers_in(text: str) -> list[float]:
+    """Values said or written: 'setecentos e cinquenta' and '750' are both [750]. A lone 'um/uma' is an article."""
+    s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
+    s = re.sub(r"\bpor\s*cento\b", " % ", s)
+    toks = re.findall(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:,\d+)?|[a-z]+|%", s)
+    out: list[float] = []
+    total = cur = 0.0
+    last: float | None = None  # size of the previous number word; None = no number open
+
+    def close() -> None:
+        nonlocal total, cur, last
+        if last is not None:
+            out.append(total + cur)
+        total, cur, last = 0.0, 0.0, None
+
+    for i, t in enumerate(toks):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if t[0].isdigit():
+            close()
+            cur, last = float(t.replace(".", "").replace(",", ".")), 1.0
+        elif t in SCALES:
+            total, cur, last = total + (cur if last is not None and cur else 1.0) * SCALES[t], 0.0, SCALES[t]
+        elif t in UNITS:
+            if last is None and t in ("um", "uma") and nxt not in SCALES and nxt not in ("real", "%"):
+                continue
+            if last is not None and not (last >= 20 and UNITS[t] < last):
+                close()
+            cur, last = cur + UNITS[t], float(UNITS[t])
+        elif not (t == "e" and last is not None and nxt in UNITS | SCALES):
+            close()
+    close()
+    return out
 
 
 def _toks(s: str) -> list[str]:
@@ -76,6 +122,8 @@ def guard(spoken: str, corrected: str, keep: tuple[str, ...] | list[str] = ()) -
     if not b:
         return "legenda vazia"
     names = _keep_terms(keep)
+    if numbers_in(spoken) != numbers_in(corrected):
+        return "mudou número"
     small_edits = 0
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if op == "equal":
@@ -83,7 +131,8 @@ def guard(spoken: str, corrected: str, keep: tuple[str, ...] | list[str] = ()) -
         x, y = a[i1:i2], b[j1:j2]
         if "".join(x) == "".join(y):
             continue
-        if _numberish(x) and _numberish(y):
+        # Values were compared above; here only the way of writing them changes
+        if set(x + y) - {"um", "uma", "por", "e", "de"} and all(_numberish([w]) or w in MONEY for w in x + y):
             continue
         if op == "replace" and len(x) == len(y) and all(p == q or _inflection(p, q) for p, q in zip(x, y)):
             continue
@@ -126,6 +175,7 @@ def suggest(
             "note": "Ollama indisponível no momento (revisão gramatical local não acorda o PC).",
         }
     hint = f'Grafias exatas destes nomes: {", ".join(keep)}.\n' if keep else ""
+    note: str | None = None
     fixes: dict[Any, str] = {}
     refused: dict[Any, str] = {}
     for k, s in enumerate(sentences):
@@ -140,7 +190,11 @@ def suggest(
             + (f'(frase seguinte, só contexto: "{nxt}")\n' if nxt else "")
             + f'Revise esta frase: {s["text"]}'
         )
-        ans = ollama_wol.chat_json(prompt, ONE_SCHEMA, system=SYSTEM)
+        try:
+            ans = ollama_wol.chat_json(prompt, ONE_SCHEMA, system=SYSTEM)
+        except Exception as e:  # keep what was already reviewed
+            note = f"Ollama caiu na frase {k + 1} de {len(sentences)}: {str(e)[:120]}. O resto ficou sem revisão."
+            break
         new = _finish(s["text"], str(ans.get("legenda") or "").strip())
         if not new or new == s["text"]:
             continue
@@ -149,4 +203,4 @@ def suggest(
             refused[s["id"]] = f"{why} (sugeriu: {new})"
         else:
             fixes[s["id"]] = new
-    return {"fixes": fixes, "refused": refused, "offline": False}
+    return {"fixes": fixes, "refused": refused, "offline": False, **({"note": note} if note else {})}

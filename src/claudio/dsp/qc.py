@@ -24,6 +24,16 @@ PLATFORMS: dict[str, dict[str, Any]] = {
 }
 
 
+def platform_rules(platform: str | None) -> dict[str, Any] | None:
+    """Delivery rules by name. A typo must fail loudly: skipping the check looked like an approval."""
+    if not platform:
+        return None
+    key = platform.strip().lower()
+    if key not in PLATFORMS:
+        raise ValueError(f"plataforma desconhecida: {platform} (use {', '.join(PLATFORMS)})")
+    return PLATFORMS[key]
+
+
 def _tc(sec: float, fps: float) -> str:
     f = int(round(sec * fps))
     fi = max(1, round(fps))
@@ -69,6 +79,7 @@ def voice_spectral_report(path: str, s: float, e: float, sr: int = 48000) -> dic
 
 def qc_timeline(ir: TimelineIR, platform: str | None = None, check_audio_files: bool = True) -> dict[str, Any]:
     """Inspect a TimelineIR for editorial, technical, voice spectral, and delivery platform issues."""
+    pf = platform_rules(platform)
     F = ir.fps_float
     issues: list[dict[str, Any]] = []
 
@@ -176,13 +187,11 @@ def qc_timeline(ir: TimelineIR, platform: str | None = None, check_audio_files: 
                 add("aviso", tb, "salto de volume entre falas", f"{na} {la:.0f} dB → {nb} {lb:.0f} dB")
 
     # Delivery platform checks
-    if platform:
-        pf = PLATFORMS.get(platform.lower())
-        if pf:
-            if (ir.width, ir.height) != pf["size"]:
-                add("erro", 0.0, f"formato ≠ {pf['label']}", f"{ir.width}x{ir.height} (esperado {pf['size'][0]}x{pf['size'][1]})")
-            if pf["max_s"] and ir.duration_s > pf["max_s"]:
-                add("aviso", ir.duration_s, f"duração acima do limite ({pf['label']})", f"{ir.duration_s:.1f}s > {pf['max_s']}s")
+    if pf:
+        if (ir.width, ir.height) != pf["size"]:
+            add("erro", 0.0, f"formato ≠ {pf['label']}", f"{ir.width}x{ir.height} (esperado {pf['size'][0]}x{pf['size'][1]})")
+        if pf["max_s"] and ir.duration_s > pf["max_s"]:
+            add("aviso", ir.duration_s, f"duração acima do limite ({pf['label']})", f"{ir.duration_s:.1f}s > {pf['max_s']}s")
 
     issues.sort(key=lambda x: (0 if x["severity"] == "erro" else 1, x["tl"]))
     return {

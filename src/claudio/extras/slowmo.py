@@ -8,6 +8,7 @@ original clips untouched below for A/B comparison.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -41,6 +42,23 @@ def _stream_info(path: str) -> dict[str, Any]:
     return json.loads(raw)["streams"][0]
 
 
+def _check_and_place(part: Path, dst: Path, n_out: int, procs: tuple[tuple[Any, bytes, str], ...]) -> None:
+    """Only a complete file gets the final name: a cut-short one would be reused as cache for ever."""
+    enc_ok = procs[1][0].returncode == 0
+    got = 0
+    if enc_ok and part.is_file():
+        st = json.loads(config.run_cmd(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "json", str(part)]).stdout)["streams"]
+        got = int((st or [{}])[0].get("nb_frames") or 0)
+    if got < n_out:
+        # The encoder stops reading at n_out frames, so the others may legitimately end with a broken pipe
+        for p, e, who in procs:
+            if p.returncode:
+                raise RuntimeError(f"{who} falhou: " + e.decode("utf-8", "replace").strip()[-500:])
+        if not got:
+            raise RuntimeError("câmera lenta falhou: nenhum quadro gerado")
+    os.replace(part, dst)
+
+
 def interpolate_clip(
     path: str | Path,
     src_in: float,
@@ -60,7 +78,10 @@ def interpolate_clip(
     dst = Path(config.local_path(str(out_path)))
     dst.parent.mkdir(parents=True, exist_ok=True)
     st = _stream_info(lp)
-    W, H = int(st["width"]), int(st["height"])
+    # ffmpeg stands phone footage up and the new file has no rotation tag, so work on the displayed size
+    info = probe_media(lp)
+    W, H = (info.width, info.height) if info.width and info.height else (int(st["width"]), int(st["height"]))
+    part = dst.with_name(dst.stem + ".part" + dst.suffix)
     n_out = n_out or int(round(n_in * factor))
     m = _matrix(st)
     rng = "pc" if st.get("color_range") == "pc" else "tv"
@@ -71,7 +92,7 @@ def interpolate_clip(
         for x in (flag, str(st[k]))
     ]
     dec = [
-        "ffmpeg", "-v", "error", "-noautorotate", "-ss", f"{src_in:.4f}", "-i", lp, "-an", "-frames:v", str(n_in),
+        "ffmpeg", "-v", "error", "-ss", f"{src_in:.4f}", "-i", lp, "-an", "-frames:v", str(n_in),
         "-vf", f"scale=in_color_matrix={m}:in_range={rng}:flags=accurate_rnd+full_chroma_int,format=rgb48le",
         "-f", "rawvideo", "-pix_fmt", "rgb48le", "-",
     ]
@@ -84,7 +105,7 @@ def interpolate_clip(
         "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{W}x{H}", "-r", f"{fps_out:.6f}", "-i", "-",
         "-frames:v", str(n_out),
         "-vf", f"scale=out_color_matrix={m}:out_range={rng}:flags=accurate_rnd+full_chroma_int,format=yuv422p10le",
-        "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-color_range", rng, *tags, str(dst),
+        "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-color_range", rng, *tags, str(part),
     ]
     t0 = time.time()
     p1 = subprocess.Popen(dec, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -96,9 +117,10 @@ def interpolate_clip(
     e3 = p3.communicate()[1]
     e2 = p2.communicate()[1]
     e1 = p1.communicate()[1]
-    for p, e, who in ((p2, e2, "RIFE"), (p3, e3, "ffmpeg (ProRes)"), (p1, e1, "ffmpeg (leitura)")):
-        if p.returncode not in (0, None) and not (p is not p3 and p3.returncode == 0):
-            raise RuntimeError(f"{who} falhou: " + e.decode("utf-8", "replace").strip()[-500:])
+    try:
+        _check_and_place(part, dst, n_out, ((p2, e2, "RIFE"), (p3, e3, "ffmpeg (ProRes)"), (p1, e1, "ffmpeg (leitura)")))
+    finally:
+        part.unlink(missing_ok=True)
     return {"path": str(dst), "frames": n_out, "seconds": round(time.time() - t0, 1)}
 
 
@@ -178,7 +200,9 @@ def apply_slowmo(
         orig: TimelineClip = it["clip"]
         n_in = min(int(math.ceil(it["frames_tl"] / it["factor"])) + 1, max(2, int(round(it["src_used"] * it["fps_src"])) + 1))
         stem = Path(orig.path).stem
-        dst = dest_dir / f"{stem}_{it['speed_pct']:g}pct_{int(round(it['src_in'] * it['fps_src']))}.mov"
+        # Cards repeat names (C0001) and a trimmed shot needs another length: both are part of the cache key
+        key = hashlib.sha1(f"{orig.path}|{it['src_in']:.4f}|{it['frames_tl']}|{it['factor']}|{ir.fps}|{scale}".encode()).hexdigest()[:8]
+        dst = dest_dir / f"{stem}_{it['speed_pct']:g}pct_{key}.mov"
         if not dst.is_file():
             r = interpolate_clip(orig.path, it["src_in"], n_in, it["factor"], dst, F, n_out=it["frames_tl"], scale=scale)
             spent += r["seconds"]

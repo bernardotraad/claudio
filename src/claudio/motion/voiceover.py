@@ -36,7 +36,7 @@ def apply_pronunciation(text: str, pronuncia: dict[str, str] | None) -> str:
         return text
     out = text
     for written, spoken in sorted(pronuncia.items(), key=lambda kv: -len(kv[0])):
-        out = re.sub(rf"\b{re.escape(written)}\b", spoken, out)
+        out = re.sub(rf"(?<!\w){re.escape(written)}(?!\w)", lambda _, s=spoken: s, out)
     return out
 
 
@@ -111,11 +111,16 @@ def generate_elevenlabs_take(
     )
     r.raise_for_status()
     data = r.json()
-    mp3 = out_d / f"{name}.mp3"
+    stem, k = name, 1
+    while (out_d / f"{stem}.mp3").exists() or (out_d / f"{stem}_words.json").exists():
+        k += 1  # never over a take that was already paid for and may be on the timeline
+        stem = f"{name}_{k}"
+    mp3 = out_d / f"{stem}.mp3"
     mp3.write_bytes(base64.b64decode(data["audio_base64"]))
     words = respell_words(words_from_alignment(data.get("alignment") or {}), text)
-    wp = out_d / f"{name}_words.json"
-    wp.write_text(json.dumps(words, ensure_ascii=False, indent=1), encoding="utf-8")
+    wp = out_d / f"{stem}_words.json"
+    meta = {"words": words, "text": text, "voice": voice, "speed": float(speed), "sentence_break": sentence_break}
+    wp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return {
         "audio": config.nle_path(mp3),
         "words_json": config.nle_path(wp),
@@ -208,7 +213,7 @@ def fix_line(
     new_text: str | None = None,
     *,
     voice: str | None = None,
-    speed: float = 1.0,
+    speed: float | None = None,
     pronuncia: dict[str, str] | None = None,
     words_path: str | Path | None = None,
     generate: Any | None = None,
@@ -229,6 +234,7 @@ def fix_line(
         raise ValueError(f"nenhuma palavra da frase {line} encontrada nos tempos do take")
     i0, i1 = idx[0], idx[-1]
     use_voice = voice or meta.get("voice")
+    speed = float(speed if speed is not None else meta.get("speed") or 1.0)
     if not use_voice and generate is None:
         raise ValueError("voice obrigatório (não gravado nos metadados do take)")
 
@@ -327,8 +333,7 @@ def clean_narration_gaps(
 ) -> dict[str, Any]:
     """Silence mouth clicks ('tsc') and breaths in pauses between words without clipping soft consonants."""
     ap = Path(config.local_path(str(audio_path)))
-    wp = Path(config.local_path(str(words_path))) if words_path else ap.with_name(ap.stem + "_words.json")
-    words = json.loads(wp.read_text(encoding="utf-8"))
+    words, meta, wp = _load_words_and_meta(ap, Path(config.local_path(str(words_path))) if words_path else None)
     raw = config.run_cmd(["ffmpeg", "-v", "error", "-i", str(ap), "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"]).stdout
     x = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
 
@@ -353,12 +358,14 @@ def clean_narration_gaps(
         wf.setsampwidth(2)
         wf.setframerate(SR)
         wf.writeframes((np.clip(x, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
-    return {"audio": config.nle_path(out_wav), "words_json": config.nle_path(wp), "gaps_cleaned": cleaned}
+    out_wp = out_wav.with_name(out_wav.stem + "_words.json")  # same timing, so fix_line works on the clean take too
+    out_wp.write_text(json.dumps({**meta, "words": words}, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"audio": config.nle_path(out_wav), "words_json": config.nle_path(out_wp), "gaps_cleaned": cleaned}
 
 
 def retime_plan(
-    old_words: list[dict[str, Any]],
-    new_words: list[dict[str, Any]],
+    old_words: list[dict[str, Any]] | dict[str, Any],
+    new_words: list[dict[str, Any]] | dict[str, Any],
     clips: list[dict[str, Any]],
     *,
     fps: str = "24000/1001",
@@ -368,6 +375,8 @@ def retime_plan(
     F = float(Fraction(fps))
     snap = lambda s: round(round(s * F) / F, 4)
 
+    old_words = old_words["words"] if isinstance(old_words, dict) else old_words
+    new_words = new_words["words"] if isinstance(new_words, dict) else new_words
     old_norm = [normalize_pt(w["w"]) for w in old_words]
     new_norm = [normalize_pt(w["w"]) for w in new_words]
     sm = difflib.SequenceMatcher(None, old_norm, new_norm, autojunk=False)
@@ -386,9 +395,16 @@ def retime_plan(
             lead = st_old - old_words[anchor_idx]["s"]
             new_s = max(0.0, new_words[old_to_new[anchor_idx]]["s"] + lead - offset)
             anchor_w = old_words[anchor_idx]["w"]
+        elif old_to_new:
+            # Past the last word (end card, music tail): keep the same distance from it
+            last = max(old_to_new)
+            new_s = max(0.0, new_words[old_to_new[last]]["e"] + st_old - old_words[last]["e"] - offset)
+            anchor_w = old_words[last]["w"]
         else:
             new_s = float(c["start"])
             anchor_w = None
+        if mapped:
+            new_s = max(new_s, mapped[-1]["new_start"])
         mapped.append({
             **c,
             "anchor_word": anchor_w,

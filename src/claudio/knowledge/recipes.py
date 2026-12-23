@@ -19,8 +19,22 @@ def user_dir() -> Path:
     return config.CONFIG_DIR / "receitas"
 
 
-def _key(name: str) -> str:
-    return re.sub(r"[^a-z0-9_-]+", "-", name.strip().lower()).strip("-")
+_key = config.slug
+
+
+def _find(name: str) -> str | None:
+    """Key of an existing recipe; also accepts the accent-mangled names older versions saved."""
+    files = _all_files()
+    old = re.sub(r"[^a-z0-9_-]+", "-", name.strip().lower()).strip("-")
+    return next((k for k in ("_comum" if _key(name) == "comum" else _key(name), old) if k in files), None)
+
+
+def body_of(name: str) -> str:
+    """The recipe's own text, without the shared rules appended."""
+    key = _find(name)
+    if not key:
+        raise KeyError(f"Receita não encontrada: {name}")
+    return parse_recipe(_all_files()[key][0].read_text(encoding="utf-8"))[1]
 
 
 def parse_recipe(markdown: str) -> tuple[dict[str, Any], str]:
@@ -92,8 +106,8 @@ def listing() -> list[dict[str, Any]]:
 
 def load(name: str, section: str | None = None) -> dict[str, Any]:
     files = _all_files()
-    key = "_comum" if _key(name) in ("comum", "_comum") else _key(name)
-    if key not in files:
+    key = _find(name)
+    if not key:
         raise KeyError(f"Receita não encontrada: {name} (disponíveis: {', '.join(k for k in files if not k.startswith('_'))})")
     p, origin = files[key]
     meta, body = parse_recipe(p.read_text(encoding="utf-8"))
@@ -120,6 +134,8 @@ def save(name: str, markdown: str) -> dict[str, Any]:
     if missing or not body.strip():
         raise ValueError("Frontmatter inválido ou corpo vazio: falta " + ", ".join(missing))
     key = _key(name)
+    if not key:
+        raise ValueError(f"nome de receita inválido: {name!r}")
     d = user_dir()
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{key}.md"

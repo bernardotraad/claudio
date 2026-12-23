@@ -15,6 +15,9 @@ from mcp.server.fastmcp import Image as FastMCPImage
 from claudio.daemon.mcp_server import INSTRUCTIONS, mcp
 
 
+MAX_TEXT = 24000
+
+
 def list_tool_specs() -> list[dict[str, Any]]:
     """Return canonical [{name, description, parameters}] for all 16 Cláudio tools."""
     specs: list[dict[str, Any]] = []
@@ -43,10 +46,25 @@ def openai_tools() -> list[dict[str, Any]]:
     ]
 
 
+def _free_form(node: Any) -> bool:
+    """An object without declared fields, or a list of them."""
+    if not isinstance(node, dict):
+        return False
+    if "anyOf" in node:
+        return any(_free_form(x) for x in node["anyOf"])
+    if node.get("type") == "object":
+        return not node.get("properties")
+    return node.get("type") == "array" and _free_form(node.get("items"))
+
+
 def _clean_gemini_schema(node: Any) -> Any:
     """Sanitize JSON Schema into Google Gemini's strict OpenAPI subset (no anyOf/additionalProperties/default)."""
     if not isinstance(node, dict):
         return node
+    if _free_form(node):
+        # Gemini has no "any object" type: the model writes JSON text and execute_tool parses it
+        desc = str(node.get("description") or "").strip()
+        return {"type": "STRING", "description": (desc + " " if desc else "") + "JSON em texto (objeto ou lista)."}
     if "anyOf" in node:
         non_null = [x for x in node["anyOf"] if isinstance(x, dict) and x.get("type") != "null"]
         chosen = non_null[0] if non_null else {"type": "string"}
@@ -64,10 +82,7 @@ def _clean_gemini_schema(node: Any) -> Any:
         out["enum"] = list(node["enum"])
     if out.get("type") == "OBJECT":
         props = node.get("properties") or {}
-        if props:
-            out["properties"] = {k: _clean_gemini_schema(v) for k, v in props.items()}
-        else:
-            out["properties"] = {"_note": {"type": "STRING"}}
+        out["properties"] = {k: _clean_gemini_schema(v) for k, v in props.items()}
         if node.get("required"):
             out["required"] = [r for r in node["required"] if r in out["properties"]]
     elif out.get("type") == "ARRAY":
@@ -108,7 +123,14 @@ def execute_tool(name: str, arguments: dict[str, Any]) -> tuple[str, list[dict[s
         return json.dumps({"error": f"Ferramenta desconhecida: {name}"}, ensure_ascii=False), [], []
 
     try:
-        res = tool.fn(**(arguments or {}))
+        # Same conversion and checks Claude gets through MCP: other models send "5", '{"a": 1}' or wrong names
+        args = {k: v for k, v in (arguments or {}).items() if v is not None}
+        valid = tool.fn_metadata.arg_model.model_fields
+        unknown = [k for k in args if k not in valid]
+        if unknown:
+            raise ValueError(f"argumento desconhecido: {', '.join(unknown)} (aceita: {', '.join(valid)})")
+        parsed = tool.fn_metadata.arg_model.model_validate(tool.fn_metadata.pre_parse_json(args))
+        res = tool.fn(**parsed.model_dump_one_level())
     except Exception as e:
         return json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False), [], []
 
@@ -134,7 +156,9 @@ def execute_tool(name: str, arguments: dict[str, Any]) -> tuple[str, list[dict[s
             text_parts.append(json.dumps(it, ensure_ascii=False, default=str))
 
     text_out = "\n".join(text_parts) if text_parts else json.dumps({"ok": True})
-    return text_out[:24000], artifacts, images
+    if len(text_out) > MAX_TEXT:
+        text_out = text_out[:MAX_TEXT] + f"\n[cortado: {len(text_out) - MAX_TEXT} caracteres a mais; peça um trecho menor]"
+    return text_out, artifacts, images
 
 
 def system_prompt(context_header: str) -> str:

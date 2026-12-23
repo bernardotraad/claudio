@@ -64,11 +64,22 @@ def _rot_vf(deg: int) -> str:
 
 def grab(path: str | Path, t: float, width: int = 640, user_rotation: int = 0) -> Image.Image:
     lp = config.local_path(str(path))
-    raw = config.run_cmd([
-        "ffmpeg", "-loglevel", "error", "-ss", f"{max(t, 0.0):.3f}", "-i", lp,
-        "-frames:v", "1", "-vf", f"{_rot_vf(user_rotation)}scale={width}:-2",
-        "-pix_fmt", "rgb24", "-f", "image2pipe", "-vcodec", "ppm", "-",
-    ]).stdout
+    raw = b""
+    # Audio often outlasts the picture, and t == duration has no frame: step back to the last one
+    for back in (0.0, 0.1, 0.5, 2.0):
+        try:
+            raw = config.run_cmd([
+                "ffmpeg", "-loglevel", "error", "-ss", f"{max(t - back, 0.0):.3f}", "-i", lp,
+                "-frames:v", "1", "-vf", f"{_rot_vf(user_rotation)}scale={width}:-2",
+                "-pix_fmt", "rgb24", "-f", "image2pipe", "-vcodec", "ppm", "-",
+            ]).stdout
+        except RuntimeError:
+            if back == 0.0 and t < 0.1 or not Path(lp).is_file():
+                raise
+        if raw or t - back <= 0:
+            break
+    if not raw:
+        raise RuntimeError(f"sem imagem em {t:.2f}s de {Path(lp).name}")
     hdr = raw[:64].split(maxsplit=4)
     w, h = int(hdr[1]), int(hdr[2])
     off = len(b" ".join(hdr[:4])) + 1

@@ -30,7 +30,11 @@ def run_benchmark(bench_file: str | Path | None = None, only_recipe: str | None 
                 results.append({"nota": c.get("nota"), "ok": False, "error": "nenhum XML na pasta"})
                 continue
             xml_ref = xmls[0]
-        ir = read_fcp7(xml_ref)
+        try:
+            ir = read_fcp7(xml_ref)
+        except Exception as e:  # one missing/bad delivery must not hide the others
+            results.append({"receita": rec_name, "nota": c.get("nota"), "xml": config.nle_path(xml_ref), "ok": False, "error": str(e)[:200]})
+            continue
         rec = recipes.load(rec_name) if rec_name else {"meta": {}}
         ver = rec.get("meta", {}).get("verificar") or {}
         platform = c.get("plataforma", ver.get("plataforma"))

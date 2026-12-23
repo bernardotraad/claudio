@@ -69,6 +69,8 @@
     return el;
   }
 
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
   function Captions(stage, words, cues, opts) {
     const o = Object.assign({ style: "social", accent: "#4ea1ff", position: "bottom", look: null }, opts || {});
     const wrap = div(stage, "cl-cap-wrap");
@@ -93,7 +95,7 @@
     const nextEl = o.style === "karaoke" ? div(wrap, "cl-cap-next", `margin-top:12px;font:700 ${Math.round(fsBase * 0.72)}px/1.15 Montserrat,Inter,sans-serif;color:rgba(255,255,255,0.48);text-shadow:0 2px 10px rgba(0,0,0,0.6);`) : null;
 
     return function seekCaptions(t) {
-      const idx = cues.findIndex((c) => t >= c.s && t <= c.e);
+      const idx = cues.findIndex((c) => t >= c.s && t < c.e);
       if (idx < 0) {
         wrap.style.opacity = "0";
         lineEl.innerHTML = "";
@@ -112,11 +114,11 @@
           const sung = t > w.e;
           if (o.style === "karaoke") {
             const fill = sung ? o.accent : active ? o.accent : "#ffffff";
-            return `<span style="color:${fill};transition:none">${w.w}</span>`;
+            return `<span style="color:${fill};transition:none">${esc(w.w)}</span>`;
           }
           const col = active ? o.accent : "inherit";
           const sc = active && o.style === "bold" ? "display:inline-block;transform:scale(1.1);" : "";
-          return `<span style="color:${col};${sc}">${w.w}</span>`;
+          return `<span style="color:${col};${sc}">${esc(w.w)}</span>`;
         }).join(" ");
       } else {
         lineEl.textContent = c.text;

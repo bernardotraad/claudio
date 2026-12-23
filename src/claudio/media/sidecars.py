@@ -1,7 +1,7 @@
 """claudio.media.sidecars — Generate human- and agent-readable `<clip>.md` and `_CLAUDIO.md` sidecars from JobStore."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +73,18 @@ def format_clip_markdown(rec: dict[str, Any], words: list[dict[str, Any]], logs:
     return "\n".join(lines)
 
 
+def _sidecar_path(media: Path, name: str, shared: bool) -> Path | None:
+    """`<clip>.md`, or `<clip>.<ext>.md` when two media share the name or the short one is the editor's own note."""
+    full = media.with_name(media.name + ".md")
+    for p in ([full] if shared else [media.with_suffix(".md"), full]):
+        if not p.exists():
+            return p
+        head = p.read_text(encoding="utf-8", errors="replace")[:4000]
+        if head.startswith(f"# {name}\n") and "- **Arquivo:** `" in head:
+            return p
+    return None
+
+
 def write_sidecars(store: JobStore, *, write_clip_md: bool = True, write_folder_index: bool = True) -> dict[str, Any]:
     """Export `<clip>.md` beside each media file and `_CLAUDIO.md` in each indexed folder."""
     clips = store.list_clips(indexed_only=True)
@@ -80,6 +92,7 @@ def write_sidecars(store: JobStore, *, write_clip_md: bool = True, write_folder_
     written_clips: list[str] = []
     written_folders: list[str] = []
     skipped: list[str] = []
+    stems = Counter(str(Path(r["path"]).with_suffix("")).lower() for r in clips)
 
     for rec in clips:
         cid = rec["clip_id"]
@@ -91,8 +104,11 @@ def write_sidecars(store: JobStore, *, write_clip_md: bool = True, write_folder_
             continue
         by_dir[p.parent].append((rec, words, logs))
         if write_clip_md:
-            md_path = p.with_suffix(".md")
             try:
+                md_path = _sidecar_path(p, rec["info"].name, stems[str(p.with_suffix("")).lower()] > 1)
+                if not md_path:
+                    skipped.append(rec["name"])
+                    continue
                 md_path.write_text(format_clip_markdown(rec, words, logs), encoding="utf-8")
                 written_clips.append(str(md_path))
             except OSError:

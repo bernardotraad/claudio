@@ -157,23 +157,24 @@ def describe_clip_vlm(
     mdl = model or ollama_wol.default_model("vlm")
     bdir = store.blob_dir(clip["clip_id"])
     cache_p = bdir / "vlm_v2.json"
-    vcache: dict[str, Any] = json.loads(cache_p.read_text(encoding="utf-8")) if (cache_p.is_file() and not force) else {}
+    try:
+        vcache: dict[str, Any] = json.loads(cache_p.read_text(encoding="utf-8")) if cache_p.is_file() else {}
+    except ValueError:
+        vcache = {}
 
     ask_fn = evaluator or (lambda img_b, pr, sc: ollama_wol.vision_json(img_b, pr, sc, model=mdl, ctx=4096))
     rot = int(info.user_rotation) % 360
     clk = info.clock()
 
-    # Clear prior vlm_local entries for this clip while preserving manual/Claude logs
-    with store.tx() as conn:
-        conn.execute("DELETE FROM logs WHERE clip_id = ? AND source = ?", (clip["clip_id"], VLM_SOURCE))
-
     evaluated: list[dict[str, Any]] = []
+    logs: list[tuple[float, float, str, list[str], int]] = []
     vlm_error: str | None = None
     for i, (a, b) in enumerate(segs):
         progress(i, len(segs), f"trecho {i + 1}/{len(segs)}")
         key = f"{mdl}|r{rot}|{a:.2f}|{b:.2f}"
-        seen = vcache.get(key)
-        if seen is None:
+        known = vcache.get(key)
+        seen = None if force else known
+        if seen is None and vlm_error is None:
             try:
                 grid = build_2x2_strip(info.path, a, b, user_rotation=rot)
                 jpeg = visual.to_jpeg(grid, quality=85, max_side=1280)
@@ -182,8 +183,8 @@ def describe_clip_vlm(
                     vcache[key] = seen
             except Exception as e:
                 vlm_error = f"{type(e).__name__}: {e}"
-                break
-
+        # Machine went offline half-way: what was already seen before still counts
+        seen = seen or (known if vlm_error else None)
         if not seen or not seen.get("descricao"):
             continue
         rating = max(1, min(5, int(seen.get("nota_editorial") or 3)))
@@ -194,15 +195,20 @@ def describe_clip_vlm(
         )
         if seen.get("acao"):
             summary += f" · ação: {str(seen['acao']).strip()}"
-        store.add_log(
-            clip["clip_id"], a, b, summary,
-            tags=tags,
-            rating=rating,
-            tc_in=clk.tc(clk.frame(a, "floor")),
-            source=VLM_SOURCE,
-            replace=False,
-        )
+        logs.append((a, b, summary, tags, rating))
         evaluated.append({"s": a, "e": b, "rating": rating, **seen})
+
+    # Old vlm_local lines go only now, and only where there is something to put in their place
+    with store.tx() as conn:
+        if not vlm_error:
+            conn.execute("DELETE FROM logs WHERE clip_id = ? AND source = ?", (clip["clip_id"], VLM_SOURCE))
+        for a, b, *_ in logs:
+            conn.execute(
+                "DELETE FROM logs WHERE clip_id = ? AND source = ? AND start_s < ? AND end_s > ?",
+                (clip["clip_id"], VLM_SOURCE, b - 0.01, a + 0.01),
+            )
+    for a, b, summary, tags, rating in logs:
+        store.add_log(clip["clip_id"], a, b, summary, tags=tags, rating=rating, tc_in=clk.tc(clk.frame(a, "floor")), source=VLM_SOURCE)
 
     if vcache:
         cache_p.write_text(json.dumps(vcache, ensure_ascii=False, indent=1), encoding="utf-8")

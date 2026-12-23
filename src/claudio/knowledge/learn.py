@@ -12,6 +12,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -27,6 +28,7 @@ from claudio.media import clip_search, indexer
 from claudio.media.store import JobStore
 
 VIDEO_EXT = (".mp4", ".mov", ".mxf", ".m4v")
+CAPTION_SAMPLE_S = 600  # enough to read the caption pattern; a whole podcast would fill the RAM
 
 
 def _loudness(path: str) -> tuple[float | None, float | None]:
@@ -41,7 +43,7 @@ def _loudness(path: str) -> tuple[float | None, float | None]:
 
 def _gray_frames(path: str, fps: int = 10, w: int = 90, h: int = 160) -> np.ndarray:
     r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", path, "-vf", f"fps={fps},scale={w}:{h},format=gray", "-f", "rawvideo", "-"],
+        ["ffmpeg", "-v", "error", "-t", str(CAPTION_SAMPLE_S), "-i", path, "-vf", f"fps={fps},scale={w}:{h},format=gray", "-f", "rawvideo", "-"],
         capture_output=True, check=False,
     )
     a = np.frombuffer(r.stdout, np.uint8)
@@ -50,6 +52,7 @@ def _gray_frames(path: str, fps: int = 10, w: int = 90, h: int = 160) -> np.ndar
 
 def estimate_burned_captions(path: str, duration: float, fps: int = 10, bands: int = 16) -> dict[str, Any] | None:
     """Estimate burned-in caption presence, vertical band, and swap cadence without OCR."""
+    duration = min(duration, CAPTION_SAMPLE_S)
     f = _gray_frames(path, fps)
     if len(f) < 3 or duration <= 0:
         return None
@@ -131,8 +134,7 @@ def study_motion_and_scale(path: str, duration: float, fps: int = 4, width: int 
         return {"movimento_mediano": None, "punch_ins_por_min": None, "fechamento_parado_s": None}
 
     frames = np.frombuffer(r.stdout[: n * fsize], dtype=np.uint8).reshape(n, th, tw)
-    diffs = np.abs(frames[1:].astype(np.int16) - frames[:-1].astype(np.int16)) > 16
-    activity = diffs.mean(axis=(1, 2))
+    activity = np.array([(np.abs(b.astype(np.int16) - a) > 16).mean() for a, b in zip(frames, frames[1:])])
     mov_med = round(float(np.median(activity)), 4)
 
     # Quiet closing hold (stationary lockup/end-card tail)
@@ -189,10 +191,14 @@ def study_motion_and_scale(path: str, duration: float, fps: int = 4, width: int 
 
 def measure_video(path: str | Path, store: JobStore | None = None, *, skip_stt: bool = False) -> dict[str, Any]:
     """Measure one delivered video using local Whisper (never paid STT)."""
+    if store is None:
+        tmp_dir = tempfile.mkdtemp(prefix="claudio_learn_")
+        try:
+            return measure_video(path, JobStore(tmp_dir), skip_stt=skip_stt)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     lp = config.local_path(str(path))
-    own_store = store is None
-    tmp_dir = Path(tempfile.mkdtemp(prefix="claudio_learn_")) if own_store else None
-    st = store or JobStore(tmp_dir)  # type: ignore[arg-type]
+    st = store
     rec = indexer.index_clip(lp, st, language="pt", skip_stt=skip_stt, stt_engine="whisper")
     info = rec["info"]
     pic = rec.get("picture") or {}
@@ -201,18 +207,21 @@ def measure_video(path: str | Path, store: JobStore | None = None, *, skip_stt: 
     cuts = [c for c in (pic.get("cuts_sec") or []) if 0.1 < c < dur - 0.1]
     shots = np.diff([0.0] + cuts + [dur]) if dur > 0 else np.array([0.0])
     words = [w for w in st.get_words(rec["clip_id"]) if str(w.get("w", "")).strip()]
+    # Transcribed fine and nobody speaks: the level above the noise floor is music, not speech
+    silent = not skip_stt and not words and rec.get("speech") is not None and not rec.get("stt_error")
+    w, h = info.oriented_size
     lufs, peak = _loudness(lp)
     motion_study = study_motion_and_scale(lp, dur)
     return {
         "video": info.name,
         "path": info.nle_path,
-        "w": info.width,
-        "h": info.height,
+        "w": w,
+        "h": h,
         "fps": info.fps,
         "duracao_s": round(dur, 2),
         "planos": len(shots),
         "corte_a_cada_s": round(float(np.median(shots)), 2),
-        "fala_pct": round(100 * float(aud.get("speech_ratio") or 0)),
+        "fala_pct": 0 if silent else round(100 * float(aud.get("speech_ratio") or 0)),
         "primeira_fala_s": round(words[0]["s"], 2) if words else None,
         "vinheta_final_s": round(dur - words[-1]["e"], 2) if words else None,
         "musica_de_fundo": (aud.get("noise_floor_db") or -99) > -42 and dur > 5,
@@ -287,7 +296,7 @@ def base_for(agg: dict[str, Any]) -> str:
 def draft_recipe(client: str, agg: dict[str, Any], base: str, sources: str) -> tuple[str, str]:
     loaded = recipes.load(base)
     meta = loaded["meta"]
-    _, body = recipes.parse_recipe((recipes.BUILTIN_DIR / f"{base}.md").read_text(encoding="utf-8"))
+    body = recipes.body_of(base)
     slug = recipes._key(client)
     shot = (agg.get("corte_a_cada_s") or {}).get("mediana", 4.0)
     pad = {
@@ -361,16 +370,24 @@ def learn_from_videos(
     vids = [config.local_path(p) for p in paths] if paths else (videos_in(folder, limit) if folder else [])
     if not vids:
         return {"error": f"nenhum vídeo encontrado em {folder or paths}"}
+    if base:
+        try:
+            recipes.load(base)  # checked before the long part, not after measuring everything
+        except KeyError as e:
+            return {"error": str(e.args[0])}
     tmp_root = Path(tempfile.mkdtemp(prefix="claudio_learn_job_"))
-    store = JobStore(tmp_root)
     ms: list[dict[str, Any]] = []
     errors: list[str] = []
-    for k, v in enumerate(vids):
-        progress(f"{k + 1}/{len(vids)} {os.path.basename(v)}")
-        try:
-            ms.append(measure_video(v, store=store, skip_stt=skip_stt))
-        except Exception as e:
-            errors.append(f"{os.path.basename(v)}: {str(e)[:120]}")
+    try:
+        store = JobStore(tmp_root)
+        for k, v in enumerate(vids):
+            progress(f"{k + 1}/{len(vids)} {os.path.basename(v)}")
+            try:
+                ms.append(measure_video(v, store=store, skip_stt=skip_stt))
+            except Exception as e:
+                errors.append(f"{os.path.basename(v)}: {str(e)[:120]}")
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
     if not ms:
         return {"error": "nenhum vídeo medido", "errors": errors}
     agg = aggregate(ms)

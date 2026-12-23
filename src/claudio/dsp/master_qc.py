@@ -14,14 +14,15 @@ import os
 import re
 import statistics
 import subprocess
+from collections import deque
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
 from claudio import config
-from claudio.dsp.qc import PLATFORMS
+from claudio.dsp.qc import platform_rules
 
 EXPECTED_REC709 = {
     "color_primaries": "bt709",
@@ -159,6 +160,49 @@ def mono_fold_report(path: str, sr: int = 48000) -> dict[str, Any]:
     }
 
 
+def _display_size(v: dict[str, Any]) -> tuple[int, int]:
+    """Size as played: phone footage is stored lying down with a rotation tag."""
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    rot = next((int(sd["rotation"]) for sd in v.get("side_data_list") or [] if "rotation" in sd), 0)
+    return (h, w) if abs(rot) % 180 == 90 else (w, h)
+
+
+def _decoded_frames(path: str, vf: str, shape: tuple[int, ...]) -> Iterator[np.ndarray]:
+    size = int(np.prod(shape))
+    p = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-i", path, "-an", "-vf", vf, "-f", "rawvideo", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, bufsize=size,
+        creationflags=config.NO_WINDOW,
+    )
+    try:
+        while len(buf := p.stdout.read(size)) == size:  # type: ignore[union-attr]
+            yield np.frombuffer(buf, np.uint8).reshape(shape).astype(np.int16)
+    finally:
+        p.stdout.close()  # type: ignore[union-attr]
+        p.kill()
+        p.wait()
+
+
+def flash_frames(path: str, fps: float, size: tuple[int, int]) -> list[dict[str, Any]]:
+    """1 or 2 stray frames between equal ones, read at the native rate (at 10 fps most of them were never looked at)."""
+    w, h = size
+    out: list[dict[str, Any]] = []
+    win: deque[np.ndarray] = deque(maxlen=4)
+    last = -9
+    for i, f in enumerate(_decoded_frames(path, f"scale={w}:{h}:flags=area,format=gray", (h, w))):
+        win.append(f)
+        for k in (1, 2):
+            if len(win) < k + 2 or i - 1 - last <= 2:
+                continue
+            seq = list(win)[-(k + 2):]
+            sc = min(_local_flash_score(seq[0], m, seq[-1]) for m in seq[1:-1])
+            if sc > 0:
+                last = i - 1
+                out.append({"at_s": round((i - k) / fps, 3), "score": sc, "frames": k})
+                break
+    return out
+
+
 def _local_flash_score(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     """Detect a single-frame transient spike where frame b diverges strongly from both a and c."""
     d_ac = float(np.mean(np.abs(a.astype(np.int16) - c.astype(np.int16))))
@@ -184,23 +228,40 @@ def visual_pace_report(
     if not v:
         raise ValueError(f"Nenhum stream de vídeo encontrado em: {path}")
 
-    vw = int(v.get("width") or 1920)
-    vh = int(v.get("height") or 1080)
+    vw, vh = _display_size(v)
+    vw, vh = vw or 1920, vh or 1080
     dur = float(v.get("duration") or meta.get("format", {}).get("duration") or 0.0)
     tw = max(64, (width // 2) * 2)
     th = max(64, (int(round(tw * vh / max(vw, 1))) // 2) * 2)
 
-    raw = subprocess.run(
-        [
-            "ffmpeg", "-v", "error", "-i", lp,
-            "-vf", f"fps={fps_sample},scale={tw}:{th}:flags=area,format=rgb24",
-            "-f", "rawvideo", "-",
-        ],
-        capture_output=True, check=False,
-    ).stdout
+    step_gap = max(1, int(round(0.2 * fps_sample)))  # compare 200 ms apart
 
-    frame_bytes = tw * th * 3
-    n = len(raw) // frame_bytes if frame_bytes > 0 else 0
+    areas: list[float] = []
+    centers: list[float] = []
+    outers: list[float] = []
+    times: list[float] = []
+
+    y0, y1 = th // 4, th - th // 4
+    x0, x1 = tw // 4, tw - tw // 4
+    total_px = tw * th
+    inner_px = max(1, (y1 - y0) * (x1 - x0))
+    outer_px = max(1, total_px - inner_px)
+
+    # Streamed: a 10 min master decoded at once took gigabytes of RAM
+    n = 0
+    recent: deque[np.ndarray] = deque(maxlen=step_gap)
+    for b in _decoded_frames(lp, f"fps={fps_sample},scale={tw}:{th}:flags=area,format=rgb24", (th, tw, 3)):
+        if len(recent) == step_gap:
+            # Ignore small sensor grain (<= 16 code values in 8-bit RGB)
+            changed = np.max(np.abs(recent[0] - b), axis=-1) > 16
+            c_sum = int(changed.sum())
+            in_sum = int(changed[y0:y1, x0:x1].sum())
+            areas.append(c_sum / total_px)
+            centers.append(in_sum / inner_px)
+            outers.append((c_sum - in_sum) / outer_px)
+            times.append((n - step_gap / 2.0) / fps_sample)
+        recent.append(b)
+        n += 1
     if n < 3:
         return {
             "duration_s": round(dur, 2),
@@ -210,39 +271,7 @@ def visual_pace_report(
             "flashes": [],
             "quiet_tail_s": 0.0,
         }
-
-    frames = np.frombuffer(raw[: n * frame_bytes], dtype=np.uint8).reshape(n, th, tw, 3)
-    step_gap = max(1, int(round(0.2 * fps_sample)))  # compare 200 ms apart
-
-    areas: list[float] = []
-    centers: list[float] = []
-    outers: list[float] = []
-    times: list[float] = []
-    flashes: list[dict[str, Any]] = []
-
-    y0, y1 = th // 4, th - th // 4
-    x0, x1 = tw // 4, tw - tw // 4
-    total_px = tw * th
-    inner_px = max(1, (y1 - y0) * (x1 - x0))
-    outer_px = max(1, total_px - inner_px)
-
-    for i in range(n - step_gap):
-        a = frames[i]
-        b = frames[i + step_gap]
-        # Ignore small sensor grain (<= 16 code values in 8-bit RGB)
-        changed = np.max(np.abs(a.astype(np.int16) - b.astype(np.int16)), axis=-1) > 16
-        c_sum = int(changed.sum())
-        in_sum = int(changed[y0:y1, x0:x1].sum())
-        areas.append(c_sum / total_px)
-        centers.append(in_sum / inner_px)
-        outers.append((c_sum - in_sum) / outer_px)
-        times.append((i + step_gap / 2.0) / fps_sample)
-
-    # Check single-sample flash frames
-    for i in range(1, n - 1):
-        sc = _local_flash_score(frames[i - 1], frames[i], frames[i + 1])
-        if sc > 0:
-            flashes.append({"at_s": round(i / fps_sample, 2), "score": sc})
+    flashes = flash_frames(lp, _fps_from_stream(v), (tw // 2, max(2, th // 2)))
 
     area_arr = np.asarray(areas, dtype=np.float32)
     center_arr = np.asarray(centers, dtype=np.float32)
@@ -296,6 +325,7 @@ def qc_master(
     window_s: float = 1.4,
 ) -> dict[str, Any]:
     """Full master/export audit: Rec.709 color tags, frame cadence, LUFS/True Peak, mono fold-down, and visual pace."""
+    pf = platform_rules(platform)
     lp = config.local_path(video_path)
     if not os.path.isfile(lp):
         raise FileNotFoundError(f"Arquivo não encontrado: {video_path}")
@@ -306,8 +336,7 @@ def qc_master(
     if not v:
         raise ValueError(f"Sem stream de vídeo em: {video_path}")
 
-    vw = int(v.get("width") or 0)
-    vh = int(v.get("height") or 0)
+    vw, vh = _display_size(v)
     fps = _fps_from_stream(v)
     dur = float(v.get("duration") or meta.get("format", {}).get("duration") or 0.0)
     codec = str(v.get("codec_name") or "")
@@ -351,7 +380,6 @@ def qc_master(
 
     # 3. Audio loudness + True Peak + Mono fold-down (phone speaker safety)
     aud = mono_fold_report(lp)
-    pf = PLATFORMS.get(platform.lower()) if platform else None
     target_lufs = pf["lufs"] if pf else -14.0
     if not aud["has_audio"]:
         add("aviso", 0.0, "arquivo sem áudio", "verifique se o vídeo deveria ter som")
@@ -382,7 +410,7 @@ def qc_master(
     # 4. Visual pace + decoded flash frames
     pace = visual_pace_report(lp, window_s=window_s)
     for fl in pace["flashes"]:
-        add("erro", fl["at_s"], "flash frame detectado no export", f"salto isolado de brilho/imagem (score {fl['score']})")
+        add("aviso", fl["at_s"], "flash frame no export", f"{fl['frames']} quadro(s) diferente(s) no meio do plano: sobra de corte ou flash de foto (score {fl['score']})")
     for qr in pace["quiet_runs"][:5]:
         add(
             "aviso",

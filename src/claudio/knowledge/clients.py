@@ -14,8 +14,17 @@ JSON_START = "<!-- claudio:profile:start -->"
 JSON_END = "<!-- claudio:profile:end -->"
 
 
-def _slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9_-]+", "-", name.strip().lower()).strip("-")
+_slug = config.slug
+
+
+def _file_of(name: str) -> Path | None:
+    """The client's own file, whatever way the editor spelled it."""
+    d = config.clients_dir()
+    if not d.is_dir():
+        return None
+    old = re.sub(r"[^a-z0-9_-]+", "-", name.strip().lower()).strip("-")  # name used by older versions
+    files = sorted(p for p in d.glob("*.md") if p.name.lower() != "readme.md")
+    return next((p for p in files if _slug(p.stem) == _slug(name)), None) or next((p for p in files if p.stem == old), None)
 
 
 def list_clients() -> list[str]:
@@ -26,11 +35,7 @@ def list_clients() -> list[str]:
 
 
 def load_client(name: str) -> dict[str, Any] | None:
-    d = config.clients_dir()
-    if not d.is_dir():
-        return None
-    slug = _slug(name)
-    cand = next((p for p in d.glob("*.md") if _slug(p.stem) == slug), None)
+    cand = _file_of(name)
     if not cand:
         return None
     txt = cand.read_text(encoding="utf-8")
@@ -41,15 +46,16 @@ def load_client(name: str) -> dict[str, Any] | None:
             data.setdefault("name", cand.stem)
             data["_file"] = config.nle_path(cand)
             return data
-        except ValueError:
-            pass
+        except ValueError as e:
+            return {"name": cand.stem, "raw_markdown": txt[:4000], "_file": config.nle_path(cand), "json_error": str(e)}
     return {"name": cand.stem, "raw_markdown": txt[:4000], "_file": config.nle_path(cand)}
 
 
 def detect_client_for_path(path: str | Path) -> dict[str, Any] | None:
-    lp = config.local_path(str(path)).lower()
+    parts = ["-" + re.sub(r"[-_]+", "-", _slug(p)) + "-" for p in re.split(r"[\\/]", config.local_path(str(path)))]
     for name in sorted(list_clients(), key=len, reverse=True):
-        if re.search(r"(^|[^a-z0-9])" + re.escape(name.lower()) + r"([^a-z0-9]|$)", lp):
+        key = re.sub(r"[-_]+", "-", _slug(name)).strip("-")
+        if key and any(f"-{key}-" in p for p in parts):
             return load_client(name)
     return None
 
@@ -57,9 +63,10 @@ def detect_client_for_path(path: str | Path) -> dict[str, Any] | None:
 def save_client(name: str, updates: dict[str, Any]) -> dict[str, Any]:
     d = config.clients_dir()
     d.mkdir(parents=True, exist_ok=True)
-    slug = _slug(name)
-    p = d / f"{slug}.md"
+    p = _file_of(name) or d / f"{_slug(name) or 'cliente'}.md"
     existing = load_client(name) or {"name": name}
+    if existing.get("json_error"):
+        raise ValueError(f"O bloco de dados de {p.name} está com JSON inválido ({existing['json_error']}). Corrija à mão: salvar agora apagaria o perfil.")
     existing.pop("_file", None)
     existing.pop("raw_markdown", None)
 

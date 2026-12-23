@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import re
 import threading
-import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -61,9 +60,7 @@ def _model_path(name: str) -> str:
     d.mkdir(parents=True, exist_ok=True)
     p = d / name
     if not p.is_file():
-        tmp = p.with_suffix(".part")
-        urllib.request.urlretrieve(MODELS[name], tmp)
-        os.replace(tmp, p)
+        config.download_file(MODELS[name], p)
     return str(p)
 
 
@@ -184,12 +181,16 @@ def faces_clip(store: JobStore, clip: dict[str, Any], force: bool = False) -> di
 def voices_clip(store: JobStore, clip: dict[str, Any], force: bool = False) -> list[dict[str, Any]]:
     bdir = store.blob_dir(clip["clip_id"])
     cache_p = bdir / f"voices_v{VERSION}.npz"
-    if cache_p.is_file() and not force:
-        return list(np.load(cache_p, allow_pickle=True)["segs"])
     pcm = bdir / "a16.pcm"
     words = store.get_words(clip["clip_id"])
+    if cache_p.is_file() and not force:
+        cached = list(np.load(cache_p, allow_pickle=True)["segs"])
+        if cached or not _speech_segments(words):
+            return cached
+    if not words or not pcm.is_file():
+        return []  # not transcribed yet: caching this would silence the clip forever
     segs: list[dict[str, Any]] = []
-    if pcm.is_file() and words:
+    if _speech_segments(words):
         x = np.fromfile(pcm, np.int16).astype(np.float32) / 32768.0
         ext = _voice()
         for s, e, txt in _speech_segments(words):
@@ -211,20 +212,20 @@ def cluster_embeddings(E: np.ndarray, thr: float) -> list[int]:
     n = len(E)
     if not n:
         return []
-    S = E @ E.T
+    # One matrix updated in place: rebuilding a dict of pairs froze on jobs with hundreds of faces
+    S = (E @ E.T).astype(np.float64)
+    np.fill_diagonal(S, -np.inf)
     groups = {i: [i] for i in range(n)}
-    sim = {(i, j): float(S[i, j]) for i in range(n) for j in range(i + 1, n)}
-    while len(groups) > 1 and sim:
-        (a, b), s = max(sim.items(), key=lambda kv: kv[1])
-        if s < thr:
+    while len(groups) > 1:
+        a, b = sorted(divmod(int(S.argmax()), n))
+        if S[a, b] < thr:
             break
-        groups[a] = groups[a] + groups.pop(b)
-        sim = {k: v for k, v in sim.items() if b not in k and a not in k}
-        for c in groups:
-            if c == a:
-                continue
-            k = (min(a, c), max(a, c))
-            sim[k] = float(S[np.ix_(groups[a], groups[c])].mean())
+        na, nb = len(groups[a]), len(groups[b])
+        row = (S[a] * na + S[b] * nb) / (na + nb)
+        S[a], S[:, a] = row, row
+        S[a, a] = -np.inf
+        S[b], S[:, b] = -np.inf, -np.inf
+        groups[a] += groups.pop(b)
     lab = [0] * n
     for g, (_, members) in enumerate(sorted(groups.items(), key=lambda kv: -len(kv[1]))):
         for i in members:
@@ -240,17 +241,18 @@ def analyze_people(store: JobStore, clip_ids: list[str] | None = None) -> dict[s
         clips = [c for c in clips if c["clip_id"] in want]
     F: list[tuple[dict[str, Any], dict[str, Any]]] = []
     V: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    errors: Counter[str] = Counter()
     for c in clips:
         try:
             for x in faces_clip(store, c)["faces"]:
                 F.append((c, x))
-        except Exception:
-            pass
+        except Exception as e:
+            errors[f"rostos: {str(e)[:160]}"] += 1
         try:
             for x in voices_clip(store, c):
                 V.append((c, x))
-        except Exception:
-            pass
+        except Exception as e:
+            errors[f"vozes: {str(e)[:160]}"] += 1
 
     named_faces = store.list_people(kind="face")
     named_voices = store.list_people(kind="voice")
@@ -313,20 +315,33 @@ def analyze_people(store: JobStore, clip_ids: list[str] | None = None) -> dict[s
         for i, r in enumerate(rows):
             r["id"] = f"{tag}{i + 1}"
         out[kind] = rows
+    if errors:
+        out["errors"] = [f"{msg} ({k} clipe(s))" for msg, k in errors.most_common(5)]
     return out
 
 
 def summarize_people(res: dict[str, Any]) -> dict[str, Any]:
     def _strip(r: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in r.items() if k not in ("centroid", "members")}
-    return {"faces": [_strip(r) for r in res["faces"]], "voices": [_strip(r) for r in res["voices"]]}
+    return {
+        "faces": [_strip(r) for r in res["faces"]],
+        "voices": [_strip(r) for r in res["voices"]],
+        **({"errors": res["errors"]} if res.get("errors") else {}),
+    }
 
 
 def name_people(store: JobStore, mapping: dict[str, str], res: dict[str, Any] | None = None) -> dict[str, str]:
     """Persist names (`{"P1": "Caio", "V2": "Caio"}`) into JobStore.people by centroid."""
     res = res or analyze_people(store)
     done: dict[str, str] = {}
-    for kind_key, db_kind in (("faces", "face"), ("voices", "voice")):
+    for kind_key, db_kind, thr in (("faces", "face", FACE_T), ("voices", "voice", VOICE_T)):
+        # A correction must replace the old name: with both saved, the first one kept winning
+        for old in store.list_people(kind=db_kind) if res[kind_key] else []:
+            cen = _unit(old["centroid"])
+            row = max(res[kind_key], key=lambda r: float(r["centroid"] @ cen))
+            new = mapping.get(row["id"])
+            if new and new != old["name"] and float(row["centroid"] @ cen) >= thr:
+                store.delete_person(old["person_id"])
         for r in res[kind_key]:
             nm = mapping.get(r["id"])
             if not nm:

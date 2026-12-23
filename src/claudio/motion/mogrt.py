@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -56,10 +57,20 @@ def _rgb(hexs: str) -> list[float]:
     return [round(int(h[i : i + 2], 16) / 255.0, 4) for i in (0, 2, 4)]
 
 
-def layout(aspect: str) -> tuple[int, int, dict[str, float], dict[str, dict[str, float]], bool]:
+def aspect_key(aspect: str) -> str:
+    """'16:9', '16x9' or a sequence size such as '3840x2160' -> the template that fits it."""
     a = aspect.replace(":", "x")
-    W, H = SIZES.get(a, SIZES["9x16"])
-    t, r, b, l = SAFE.get(a, SAFE["9x16"])
+    m = re.fullmatch(r"(\d+)x(\d+)", a)
+    if a in SIZES or not m or not int(m.group(2)):
+        return a if a in SIZES else "9x16"
+    ratio = int(m.group(1)) / int(m.group(2))
+    return min(SIZES, key=lambda k: abs(SIZES[k][0] / SIZES[k][1] - ratio))
+
+
+def layout(aspect: str) -> tuple[int, int, dict[str, float], dict[str, dict[str, float]], bool]:
+    a = aspect_key(aspect)
+    W, H = SIZES[a]
+    t, r, b, l = SAFE[a]
     sb = {"x": float(l), "y": float(t), "w": float(W - l - r), "h": float(H - t - b)}
     sb["cx"], sb["cy"] = sb["x"] + sb["w"] / 2, sb["y"] + sb["h"] / 2
     tall = H / W > 1.2
@@ -251,9 +262,18 @@ def _find_afterfx() -> str | None:
     return shutil.which("AfterFX") or shutil.which("afterfx")
 
 
+def _ae_running() -> bool:
+    cmd = ["tasklist", "/FI", "IMAGENAME eq AfterFX.exe"] if config.IS_WIN else ["pgrep", "-f", "After Effects( .*)?/Contents/MacOS/After Effects|AfterFX"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=config.NO_WINDOW)
+    except OSError:
+        return False
+    return "AfterFX.exe" in r.stdout if config.IS_WIN else r.returncode == 0
+
+
 def template_name(spec: dict[str, Any], aspect: str) -> str:
     h = hashlib.sha1(json.dumps({**spec, "v": TPL_VERSION}, sort_keys=True).encode()).hexdigest()[:6]
-    return f"Claudio legenda {spec['style']} {aspect.replace(':', 'x')} {h}"
+    return f"Claudio legenda {spec['style']} {aspect_key(aspect)} {h}"
 
 
 def cached_mogrt_path(style: str, aspect: str = "9x16", accent: str = "#4ea1ff", look: dict[str, Any] | None = None, position: str = "bottom") -> Path:
@@ -280,6 +300,9 @@ def build_mogrt_with_ae(
     ae = _find_afterfx()
     if not ae:
         return {"error": "After Effects não encontrado nesta máquina (defina CLAUDIO_AFTERFX ou use captions overlay MOV).", "mogrt": config.nle_path(out)}
+    if _ae_running():
+        # The script starts a new project and quits: with the editor's project open that would throw work away
+        return {"error": "O After Effects está aberto. Salve, feche o programa e peça de novo: criar o modelo fecha o projeto aberto.", "mogrt": config.nle_path(out)}
     out_dir = out.parent
     res_p = out_dir / f"_result_{int(time.time())}.json"
     script_p = out_dir / "_claudio_captions.jsx"
