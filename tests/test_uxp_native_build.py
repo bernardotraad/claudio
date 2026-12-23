@@ -216,3 +216,17 @@ def test_uxp_timeline_to_ir_respects_25fps_and_infers_25fps_when_fps_null():
     assert ir_inferred.fps == "25"
     assert ir_inferred.clips[0].tl_out_f == 26
     assert ir_inferred.metadata.get("fps_inferred") is True
+
+
+def test_overlays_inherits_live_premiere_25fps_4k_format(monkeypatch):
+    from claudio.daemon import mcp_server
+
+    monkeypatch.setattr(
+        mcp_server,
+        "_daemon_rpc",
+        lambda method, params=None, timeout=60.0: {"fps": "25", "frame_size": "3840x2160"},
+    )
+    fps_s, ar, sz = mcp_server._live_premiere_format()
+    assert fps_s == "25"
+    assert ar == "16x9"
+    assert sz == (3840, 2160)

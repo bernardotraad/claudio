@@ -114,12 +114,24 @@ export class PremiereBridge {
     const sel: Array<{ name: string; start_s: number; end_s: number }> = [];
     if (seq.getSelection) {
       try {
-        const items = (await seq.getSelection()) || [];
+        const selObj = await seq.getSelection();
+        // Premiere Pro 25.6+ UXP returns a TrackItemSelection (with getTrackItems()), not a plain array
+        let items: any[] = [];
+        if (selObj && typeof selObj.getTrackItems === "function") {
+          items = Array.from((await selObj.getTrackItems()) || []);
+        } else if (selObj && typeof selObj.getItems === "function") {
+          items = Array.from((await selObj.getItems()) || []);
+        } else if (Array.isArray(selObj)) {
+          items = selObj;
+        }
         for (const it of items.slice(0, 20)) {
+          const nm = typeof it.getName === "function" ? await it.getName() : (it.name || "");
+          const st = typeof it.getStartTime === "function" ? await it.getStartTime() : it.start;
+          const en = typeof it.getEndTime === "function" ? await it.getEndTime() : it.end;
           sel.push({
-            name: it.name || "",
-            start_s: it.start?.seconds ?? 0,
-            end_s: it.end?.seconds ?? 0,
+            name: String(nm || ""),
+            start_s: Number(st?.seconds ?? 0),
+            end_s: Number(en?.seconds ?? 0),
           });
         }
       } catch {
@@ -574,16 +586,47 @@ export class PremiereBridge {
     if (!project) throw new Error("Nenhum projeto aberto.");
     const { item } = await this.ensureImported(project, mediaPath);
     const clipItem = this.asClipItem(item) || item;
+
+    // Premiere UXP 25.6+ sets source In/Out via ClipProjectItem actions inside a transaction
+    const ti = inS != null ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(inS))) : null;
+    const to = outS != null ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(outS))) : null;
+    if (ti || to) {
+      let setViaAction = false;
+      const anyMT = ppro.Constants?.MediaType?.ANY ?? 0;
+      if (
+        (ti && to && typeof clipItem.createSetInOutPointsAction === "function") ||
+        (ti && typeof clipItem.createSetInPointAction === "function") ||
+        (to && typeof clipItem.createSetOutPointAction === "function")
+      ) {
+        project.lockedAccess(() => {
+          project.executeTransaction((compound: any) => {
+            if (ti && to && typeof clipItem.createSetInOutPointsAction === "function") {
+              try {
+                compound.addAction(clipItem.createSetInOutPointsAction(ti, to));
+              } catch {
+                compound.addAction(clipItem.createSetInOutPointsAction(ti, to, anyMT));
+              }
+              setViaAction = true;
+            } else {
+              if (ti && typeof clipItem.createSetInPointAction === "function") {
+                compound.addAction(clipItem.createSetInPointAction(ti));
+                setViaAction = true;
+              }
+              if (to && typeof clipItem.createSetOutPointAction === "function") {
+                compound.addAction(clipItem.createSetOutPointAction(to));
+                setViaAction = true;
+              }
+            }
+          }, "Cláudio: Marcar In/Out no Source");
+        });
+      }
+      if (!setViaAction) {
+        if (ti && typeof clipItem.setInPoint === "function") await clipItem.setInPoint(ti);
+        if (to && typeof clipItem.setOutPoint === "function") await clipItem.setOutPoint(to);
+      }
+    }
     if (ppro.SourceMonitor?.openProjectItem) {
       await ppro.SourceMonitor.openProjectItem(item);
-    }
-    if (inS != null && clipItem.setInPoint) {
-      const ti = await ppro.TickTime.createWithSeconds(inS);
-      await clipItem.setInPoint(ti);
-    }
-    if (outS != null && clipItem.setOutPoint) {
-      const to = await ppro.TickTime.createWithSeconds(outS);
-      await clipItem.setOutPoint(to);
     }
     return { ok: true, name: item.name || mediaPath };
   }
@@ -739,8 +782,20 @@ export class PremiereBridge {
         const clip = await this.getTrackItemAt(seq, kind, Number(op.track_index ?? 0), Number(op.clip_index ?? 0));
         prepared.push({ op, clip, disabled: !Boolean(op.enabled) });
       } else if (op.op === "add_marker") {
+        if (!seq) throw new Error("Nenhuma sequência ativa para add_marker.");
+        const seqMarkers =
+          ppro.Markers && typeof ppro.Markers.getMarkers === "function"
+            ? await ppro.Markers.getMarkers(seq)
+            : seq?.markers;
+        if (!seqMarkers || typeof seqMarkers.createAddMarkerAction !== "function") {
+          throw new Error("Sequência não expõe Markers.createAddMarkerAction().");
+        }
         const time = await ppro.TickTime.createWithSeconds(Number(op.at_s ?? 0));
-        prepared.push({ op, time });
+        const durTick = op.duration_s
+          ? await ppro.TickTime.createWithSeconds(Math.max(0, Number(op.duration_s)))
+          : (ppro.TickTime.TIME_ZERO ?? (await ppro.TickTime.createWithSeconds(0)));
+        const markerType = ppro.Marker?.MARKER_TYPE_COMMENT ?? "Comment";
+        prepared.push({ op, seqMarkers, time, durTick, markerType });
       } else if (op.op === "set_motion") {
         if (!seq) throw new Error("Nenhuma sequência ativa para set_motion.");
         const clip = await this.getTrackItemAt(seq, "video", Number(op.video_track ?? 0), Number(op.clip_index ?? 0));
@@ -865,9 +920,15 @@ export class PremiereBridge {
               }
               compound.addAction(entry.clip.createSetDisabledAction(entry.disabled));
               applied++;
-            } else if (op.op === "add_marker" && seq?.markers?.createAddMarkerAction) {
+            } else if (op.op === "add_marker" && entry.seqMarkers?.createAddMarkerAction) {
               compound.addAction(
-                seq.markers.createAddMarkerAction(String(op.name || "Cláudio"), "Comment", entry.time, 0, String(op.comment || ""))
+                entry.seqMarkers.createAddMarkerAction(
+                  String(op.name || "Cláudio"),
+                  entry.markerType,
+                  entry.time,
+                  entry.durTick,
+                  String(op.comment || "")
+                )
               );
               applied++;
             } else if (op.op === "set_motion") {
@@ -1465,7 +1526,19 @@ export class PremiereBridge {
     for (const m of plan.markers || []) {
       markerTicks.push({ m, tick: await ppro.TickTime.createWithSeconds(Math.max(0, Number(m.at_s || 0))) });
     }
-    if (touchedClipItems.size > 0 || markerTicks.length > 0) {
+    const seqMarkers =
+      markerTicks.length > 0
+        ? (ppro.Markers && typeof ppro.Markers.getMarkers === "function"
+            ? await ppro.Markers.getMarkers(seq)
+            : seq?.markers)
+        : null;
+    const zeroDurTick =
+      markerTicks.length > 0
+        ? (ppro.TickTime.TIME_ZERO ?? (await ppro.TickTime.createWithSeconds(0)))
+        : null;
+    const markerType = ppro.Marker?.MARKER_TYPE_COMMENT ?? "Comment";
+    let markersAdded = 0;
+    if (touchedClipItems.size > 0 || (markerTicks.length > 0 && seqMarkers?.createAddMarkerAction)) {
       project.lockedAccess(() => {
         project.executeTransaction((compound: any) => {
           for (const ci of touchedClipItems) {
@@ -1473,11 +1546,12 @@ export class PremiereBridge {
               compound.addAction(ci.createClearInOutPointsAction());
             }
           }
-          if (seq.markers?.createAddMarkerAction) {
+          if (seqMarkers?.createAddMarkerAction) {
             for (const { m, tick } of markerTicks) {
               compound.addAction(
-                seq.markers.createAddMarkerAction(String(m.name || "Cláudio"), "Comment", tick, 0, String(m.comment || ""))
+                seqMarkers.createAddMarkerAction(String(m.name || "Cláudio"), markerType, tick, zeroDurTick, String(m.comment || ""))
               );
+              markersAdded++;
             }
           }
         }, `Cláudio: Marcadores e limpeza`);
@@ -1518,7 +1592,7 @@ export class PremiereBridge {
       placed,
       reused_from_project: reusedCount,
       newly_imported: importedCount,
-      markers: markerTicks.length,
+      markers: markersAdded,
       v1_gaps: v1Gaps,
       notes,
     };

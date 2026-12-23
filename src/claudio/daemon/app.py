@@ -398,12 +398,21 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
                 return {"ok": True, **rep, "xml": exp, "artifact": art}
 
             if action == "captions_srt":
-                await _step(0.15, "Exportando XML da sequência ativa…")
-                xml = await _ensure_xml(payload.get("xml_path"))
                 if not job_root:
                     raise HTTPException(400, "job_root obrigatório")
+                ir = None
+                if not payload.get("xml_path") and hub.is_premiere_connected:
+                    await _step(0.20, "Lendo timeline ativa direto do Premiere (sem XML)…")
+                    try:
+                        tl = await hub.call_premiere("readTimeline", {}, timeout=30.0)
+                        ir = uxp_timeline_to_ir(tl)
+                    except Exception:
+                        ir = None
+                if ir is None:
+                    await _step(0.15, "Exportando XML da sequência ativa…")
+                    xml = await _ensure_xml(payload.get("xml_path"))
+                    ir = read_fcp7(xml)
                 await _step(0.55, "Alinhando palavras da timeline em blocos de legenda…")
-                ir = read_fcp7(xml)
                 store = JobStore(job_root)
                 out_srt = config.profile_folder("legendas", job_root) / f"{ir.name}.srt"
                 res = await asyncio.to_thread(captions_render.make_srt_from_ir, ir, store, out_srt, style=payload.get("style", "social"))

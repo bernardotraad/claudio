@@ -635,6 +635,41 @@ def captions(
     raise ValueError(f"action inválida: {action}")
 
 
+def _live_premiere_format() -> tuple[str | None, str | None, tuple[int, int] | None]:
+    """Query active Premiere sequence for real (fps, aspect, (w, h)) so overlays don't silently default to 24fps/9x16."""
+    try:
+        st = _daemon_rpc("getState", {"include_sequences": False}, timeout=4.0)
+    except Exception:
+        return None, None, None
+    fps_s: str | None = None
+    if st.get("fps"):
+        try:
+            from claudio.timeline.uxp_bridge import _fps_str
+            fps_s = _fps_str(float(st["fps"]))
+        except Exception:
+            fps_s = str(st["fps"])
+    size_t: tuple[int, int] | None = None
+    ar: str | None = None
+    fs = str(st.get("frame_size") or "")
+    if "x" in fs:
+        try:
+            w, h = (int(x) for x in fs.lower().split("x", 1))
+            if w > 0 and h > 0:
+                size_t = (w, h)
+                ratio = w / h
+                if abs(ratio - 16 / 9) < 0.08:
+                    ar = "16x9"
+                elif abs(ratio - 9 / 16) < 0.08:
+                    ar = "9x16"
+                elif abs(ratio - 1.0) < 0.05:
+                    ar = "1x1"
+                elif abs(ratio - 4 / 5) < 0.05:
+                    ar = "4x5"
+        except ValueError:
+            pass
+    return fps_s, ar, size_t
+
+
 @mcp.tool()
 def overlays(
     action: str,
@@ -646,16 +681,19 @@ def overlays(
     cta: str = "",
     preset: str = "territorios",
     accent: str = "#4ea1ff",
-    aspect: str = "9x16",
-    fps: str = "24000/1001",
+    aspect: str | None = None,
+    fps: str | None = None,
     duration: float = 4.0,
     codec: str = "png",
 ) -> dict[str, Any]:
-    """Motor próprio de overlays RGBA (compatível com motion-designer). action: 'craft_rules' | 'render_html' | 'lower_third' | 'end_card' | 'kinetic' (preset: rise_line|split_word|mark_phrase)."""
+    """Motor próprio de overlays RGBA (herda FPS/formato da sequência ativa no Premiere). action: 'craft_rules' | 'render_html' | 'lower_third' | 'end_card' | 'kinetic'."""
     if action == "craft_rules":
         return {"craft_md": renderer.craft_reference()}
     if not out_folder:
         raise ValueError("out_folder obrigatório")
+    live_fps, live_ar, live_size = _live_premiere_format() if (fps is None or aspect is None) else (None, None, None)
+    eff_fps = fps or live_fps or "24000/1001"
+    eff_ar = aspect or live_ar or "9x16"
     if action == "lower_third":
         js = (
             f"const DUR = {duration:.3f};\n"
@@ -685,7 +723,10 @@ def overlays(
         js = code
     else:
         raise ValueError(f"action inválida: {action}")
-    res = renderer.render_overlay(js, name, out_folder, ar=aspect, fps=fps, duration=duration, codec=codec)
+    eff_scale = 2 if (live_size and max(live_size) >= 3000) else 1
+    res = renderer.render_overlay(
+        js, name, out_folder, ar=eff_ar, fps=eff_fps, duration=duration, codec=codec, scale=eff_scale,
+    )
     return {**res, "artifact": {"kind": "overlay_mov", "label": Path(res["path"]).name, "path": res["nle_path"]}}
 
 

@@ -571,3 +571,65 @@ test("readTimeline and getState read 25 fps via UXP getTimebase() or getSettings
   assert.equal(tlSettings.fps, 25);
   assert.equal(tlSettings.fps_source, "seq.getSettings");
 });
+
+test("getState reads TrackItemSelection via getTrackItems(), add_marker uses ppro.Markers.getMarkers + TickTime duration, and openInSource sets In/Out in transaction", async () => {
+  const { ppro, actions } = makeMockPremiere();
+  const project = await ppro.Project.getActiveProject();
+  const seq = await project.getActiveSequence();
+
+  // 1. TrackItemSelection (Premiere 25.6+ UXP) instead of plain array
+  seq.getSelection = async () => ({
+    getTrackItems: async () => [
+      {
+        getName: async () => "BER_001.MP4",
+        getStartTime: async () => ({ seconds: 4.0 }),
+        getEndTime: async () => ({ seconds: 8.5 }),
+      },
+    ],
+  });
+
+  // 2. Static ppro.Markers.getMarkers(seq) instead of legacy seq.markers
+  delete seq.markers;
+  ppro.Marker = { MARKER_TYPE_COMMENT: "Comment" };
+  ppro.TickTime.TIME_ZERO = { seconds: 0, _isTickTime: true };
+  ppro.Markers = {
+    getMarkers: async () => ({
+      createAddMarkerAction: (name, type, start, dur, comment) => ({
+        kind: "uxp_marker",
+        name,
+        type,
+        start,
+        dur,
+        comment,
+      }),
+    }),
+  };
+
+  // 3. openInSource uses createSetInOutPointsAction inside lockedAccess/executeTransaction
+  let openedInSource = null;
+  const srcClip = {
+    name: "CLIP.MP4",
+    getMediaFilePath: async () => "/job/VIDEOS/CLIP.MP4",
+    createSetInOutPointsAction: (i, o) => ({ kind: "src_set_in_out", in_s: i.seconds, out_s: o.seconds }),
+  };
+  project.getRootItem = async () => ({ getItems: async () => [srcClip] });
+  ppro.ClipProjectItem = { cast: (it) => (it && it.getMediaFilePath ? it : null) };
+  ppro.SourceMonitor = { openProjectItem: async (it) => { openedInSource = it.name; } };
+
+  const bridge = new PremiereBridge(ppro);
+  const st = await bridge.getState();
+  assert.equal(st.selection.length, 1);
+  assert.equal(st.selection[0].name, "BER_001.MP4");
+  assert.equal(st.selection[0].start_s, 4.0);
+  assert.equal(st.selection[0].end_s, 8.5);
+
+  const mk = await bridge.executeOps("Marcar", [{ op: "add_marker", at_s: 12.0, name: "Drop", comment: "Refrão" }]);
+  assert.equal(mk.ok, true);
+  const mAct = actions.find((a) => a.kind === "uxp_marker");
+  assert.ok(mAct, "add_marker MUST use ppro.Markers.getMarkers(seq)");
+  assert.equal(mAct.dur._isTickTime, true, "duration MUST be a TickTime, not raw number 0");
+
+  await bridge.openInSource("/job/VIDEOS/CLIP.MP4", 3.5, 6.0);
+  assert.equal(openedInSource, "CLIP.MP4");
+  assert.ok(actions.some((a) => a.kind === "src_set_in_out" && a.in_s === 3.5 && a.out_s === 6.0));
+});

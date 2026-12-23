@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "claudio"
-version = "2.2.1"
+version = "2.2.2"
 description = "Cláudio, o Editor v2 — daemon local, Timeline IR tipado, plugin UXP nativo para Premiere Pro 25.6+ e MCP enxuto"
 readme = "README.md"
 license = "MIT"
