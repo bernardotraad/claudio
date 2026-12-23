@@ -11,13 +11,15 @@ from __future__ import annotations
 import difflib
 import math
 import re
+import unicodedata
+from pathlib import PurePath
 from typing import Any, Callable
 
 import numpy as np
 
 from claudio import config
 from claudio.dsp import captions as cap_dsp
-from claudio.timeline.ir import Marker, TimelineClip, TimelineIR, Transform, Transition
+from claudio.timeline.ir import AudioKeyframe, Marker, TimelineClip, TimelineIR, Transform, Transition
 
 HESITATIONS = {
     "ãh", "ã", "ãã", "ah", "ahn", "ahm", "hã", "hãn", "hum", "hmm", "hm",
@@ -206,6 +208,16 @@ def _minus(s: float, e: float, cuts: list[tuple[float, float, str, Any]]) -> lis
     return [(a, b) for a, b in out if b - a > 1e-3]
 
 
+def _piece_keyframes(kfs: list[AudioKeyframe], a: float, b: float, new_a: float) -> list[AudioKeyframe]:
+    """Keyframes of the [a, b] piece moved to its new start, with interpolated levels at both edges."""
+    if not kfs:
+        return []
+    ts, dbs = [k.time_s for k in kfs], [k.db for k in kfs]
+    inner = [(k.time_s, k.db) for k in kfs if a < k.time_s < b]
+    pts = [(a, float(np.interp(a, ts, dbs))), *inner, (b, float(np.interp(b, ts, dbs)))]
+    return [AudioKeyframe(time_s=round(t - a + new_a, 4), db=round(d, 2)) for t, d in pts]
+
+
 def _shift(t: float, cuts: list[tuple[float, float, str, Any]]) -> float:
     return t - sum(min(b, t) - a for a, b, *_ in cuts if a < t)
 
@@ -228,6 +240,66 @@ def measure_screen_activity(path: str) -> np.ndarray:
     if not len(f):
         return np.zeros(0, np.float32)
     return np.r_[0.0, (np.abs(np.diff(f, axis=0)) > ACT_PIX).mean((1, 2))].astype(np.float32)
+
+
+_BED_DIRS = {"trilha", "trilhas", "music", "musica", "musicas", "sfx", "claudio_sfx", "soundtrack"}
+
+
+def _is_bed(c: TimelineClip) -> bool:
+    if c.audio.role in ("music", "sfx"):
+        return True
+    dirs = {unicodedata.normalize("NFKD", p).encode("ascii", "ignore").decode().lower().lstrip("#_ ")
+            for p in PurePath(config.local_path(c.path)).parts[:-1]}
+    folder = config.load_profile().pastas.trilhas.split("/")[-1].lower()
+    return bool(dirs & (_BED_DIRS | {folder}))
+
+
+def _bed_tracks(ir: TimelineIR) -> set[int]:
+    """Audio tracks holding only music/SFX. Timelines read back from Premiere carry no roles, so the
+    media folder decides; a track with any other clip (a second mic) keeps following the cuts."""
+    by_track: dict[int, list[TimelineClip]] = {}
+    for c in ir.audio_clips():
+        by_track.setdefault(c.track_index, []).append(c)
+    return {t for t, cs in by_track.items() if all(_is_bed(c) for c in cs)}
+
+
+def speech_pieces(ir: TimelineIR, store: Any) -> list[tuple[TimelineClip, float, float, list[dict[str, Any]]]]:
+    """(clip, from_s, to_s, words on the timeline clock) for every stretch of transcribed speech.
+
+    Tracks are read from A1 up and a stretch already spoken by a lower track is skipped, so a second mic
+    never doubles the words while a J/L-cut or a mono voice living on A2 is still heard.
+    """
+    F = ir.fps_float
+    beds = _bed_tracks(ir)
+    covered: list[tuple[float, float]] = []
+    out = []
+    clips = [c for c in ir.audio_clips() if c.enabled and c.path and c.track_index not in beds
+             and c.audio.role not in ("ambient", "mute") and c.speed > 0]
+    for tr in sorted({c.track_index for c in clips}):
+        mine = []
+        for c in sorted((x for x in clips if x.track_index == tr), key=lambda x: x.tl_in_f):
+            rec = (store.get_clip(c.clip_id) if c.clip_id else None) or store.get_clip_by_path(c.path)
+            if not rec:
+                continue
+            a, b = c.tl_in_f / F, c.tl_out_f / F
+            ws = [{**w, "s": a + (w["s"] - c.src_in_s) / c.speed, "e": a + (w["e"] - c.src_in_s) / c.speed}
+                  for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_in_s + (b - a) * c.speed)]
+            if not ws:
+                continue
+            mine.append((a, b))
+            for pa, pb in _minus(a, b, [(x, y, "", None) for x, y in sorted(covered)]):
+                inside = [w for w in ws if pa <= (w["s"] + w["e"]) / 2.0 <= pb]
+                if inside:
+                    out.append((c, pa, pb, inside))
+        covered += mine
+    return sorted(out, key=lambda r: r[1])
+
+
+def speech_spans(ir: TimelineIR, store: Any) -> list[dict[str, Any]]:
+    """`speech_pieces` in the shape `apply_clean_speech` takes."""
+    F = ir.fps_float
+    return [{"a": a, "b": b, "words": ws, "path": c.path, "off": c.src_in_s - c.tl_in_f / F}
+            for c, a, b, ws in speech_pieces(ir, store) if abs(c.speed - 1.0) < 1e-3]
 
 
 def apply_clean_speech(
@@ -278,14 +350,20 @@ def apply_clean_speech(
     old_dur = ir.duration_s
     new_dur = _shift(old_dur, cuts)
     speech_paths = {config.local_path(sp["path"]) for sp in spans if sp.get("path")}
-    keep_tracks = keep_audio_tracks or {
-        c.track_index for c in ir.audio_clips() if c.audio.role in ("music", "sfx")
-    }
+    keep_tracks = keep_audio_tracks or _bed_tracks(ir)
     punch_ranges = [(float(a), float(b)) for a, b in (punch or [])]
 
     new_clips: list[TimelineClip] = []
     zoomed = {"jump": 0, "punch": 0}
-    transitions: list[Transition] = list(ir.transitions)
+    # Transitions follow the cuts like everything else; one that sat inside a removed stretch goes with it
+    transitions: list[Transition] = [
+        t if t.track_kind == "audio" and t.track_index in keep_tracks
+        else t.model_copy(update={"at_frame": int(round(_shift(t.at_frame / F, cuts) * F))})
+        for t in ir.transitions
+        if (t.track_kind == "audio" and t.track_index in keep_tracks)
+        or not any(a < t.at_frame / F < b for a, b, *_ in cuts)
+    ]
+    n_transitions = len(transitions)
 
     for c in ir.clips:
         s, e = c.tl_in_f / F, c.tl_out_f / F
@@ -297,7 +375,9 @@ def apply_clean_speech(
                     new_clips.append(c.model_copy(update={
                         "tl_in_f": nf_in,
                         "tl_out_f": nf_out,
-                        "src_out_s": round(c.src_in_s + (ne - s), 4),
+                        "src_out_s": round(c.src_in_s + (ne - s) * c.speed, 4),
+                        "audio": c.audio.model_copy(update={
+                            "keyframes": [k for k in c.audio.keyframes if k.time_s <= ne + 1e-6]}),
                     }))
             continue
 
@@ -336,6 +416,7 @@ def apply_clean_speech(
                 "src_out_s": src_out,
                 "linked_group": grp,
                 "transform": tf,
+                "audio": c.audio.model_copy(update={"keyframes": _piece_keyframes(c.audio.keyframes, pa, pb, na)}),
             }))
 
     if crossfade:
@@ -368,7 +449,7 @@ def apply_clean_speech(
         "pauses_cut": len(by("pausa")),
         "fillers_cut": [{"at": round(a, 2), "word": x} for a, _, _, x in by("vício")],
         "notes_cut": noted,
-        "crossfades": len(transitions) - len(ir.transitions),
+        "crossfades": len(transitions) - n_transitions,
         "zoom": zoomed,
         "music_tracks_kept": [f"A{t}" for t in sorted(keep_tracks)],
     }

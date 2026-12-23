@@ -517,7 +517,10 @@ def write_fcp7(ir: TimelineIR, out_path: str | Path, strict: bool = True) -> dic
 
 # ───────────────────────────── FCP7 XML → IR (+ nested expansion) ─────────────────────────────
 
-def _extract_gain_db(c: ET.Element, seq_fps: float) -> tuple[float, list[AudioKeyframe]]:
+def _extract_gain_db(
+    c: ET.Element, seq_fps: float, *, tl_in_s: float = 0.0, src_in_s: float = 0.0,
+) -> tuple[float, list[AudioKeyframe]]:
+    """Clip gain + keyframes. XML `when` is source time; `AudioKeyframe.time_s` is timeline time."""
     gain_lin = 1.0
     kfs: list[AudioKeyframe] = []
     for f in c.findall("filter"):
@@ -538,7 +541,7 @@ def _extract_gain_db(c: ET.Element, seq_fps: float) -> tuple[float, list[AudioKe
                     vals.append(v)
                     if w_s is not None:
                         import math
-                        kfs.append(AudioKeyframe(time_s=round(float(w_s) / seq_fps, 4), db=round(20.0 * math.log10(v), 2)))
+                        kfs.append(AudioKeyframe(time_s=round(tl_in_s + float(w_s) / seq_fps - src_in_s, 4), db=round(20.0 * math.log10(v), 2)))
                 if vals:
                     gain_lin *= sum(vals) / len(vals)
             elif par.findtext("value"):
@@ -784,7 +787,7 @@ def read_fcp7(xml_path: str | Path) -> TimelineIR:
                 enabled = (c.findtext("enabled") or "TRUE").upper() != "FALSE"
                 tf = _extract_transform(c) if ckind != "audio" else None
                 spd = _extract_speed(c) if ckind == "video" else 1.0
-                gain_db, kfs = _extract_gain_db(c, F) if ckind == "audio" else (0.0, [])
+                gain_db, kfs = _extract_gain_db(c, Fc, tl_in_s=s, src_in_s=fi / Fc) if ckind == "audio" else (0.0, [])
                 layout = "stereo" if (kind == "audio" and tpl.get("premiereTrackType") == "Stereo") else "dual_mono"
 
                 # File dimensions & native fps

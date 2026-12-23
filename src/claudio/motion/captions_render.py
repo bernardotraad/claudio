@@ -14,26 +14,23 @@ from claudio.timeline.ir import TimelineIR
 from claudio.timeline.prproj import write_srt
 
 
-def timeline_words(ir: TimelineIR, store: JobStore, dialogue_track: int = 1) -> list[dict[str, Any]]:
-    """Collect spoken words across A1 dialogue clips shifted to the sequence clock."""
-    F = ir.fps_float
-    words: list[dict[str, Any]] = []
-    for c in sorted((x for x in ir.audio_clips() if x.track_index == dialogue_track and x.enabled), key=lambda x: x.tl_in_f):
-        rec = store.get_clip(c.clip_id) if c.clip_id else store.get_clip_by_path(c.path)
-        if not rec:
-            continue
-        tl_in_s = c.tl_in_f / F
-        for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_out_s):
-            mid = (w["s"] + w["e"]) / 2.0
-            if c.src_in_s <= mid <= c.src_out_s:
-                words.append({
-                    "w": w["w"],
-                    "s": round(tl_in_s + (w["s"] - c.src_in_s), 3),
-                    "e": round(tl_in_s + (w["e"] - c.src_in_s), 3),
-                    "p": w.get("p", 1.0),
-                    "clip": c.name,
-                })
+def timeline_words(ir: TimelineIR, store: JobStore) -> list[dict[str, Any]]:
+    """Spoken words on the sequence clock, from every dialogue track (a second mic never doubles them)."""
+    from claudio.dsp.cleanup import speech_pieces
+
+    words = [
+        {"w": w["w"], "s": round(w["s"], 3), "e": round(w["e"], 3), "p": w.get("p", 1.0), "clip": c.name}
+        for c, _a, _b, ws in speech_pieces(ir, store) for w in ws
+    ]
+    words.sort(key=lambda w: w["s"])
     return cap_dsp.amounts_at_once(cap_dsp.clean_for_reading(words))
+
+
+def timeline_cues(ir: TimelineIR, words: list[dict[str, Any]], *, style: str = "social", look: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Caption blocks within the style's reading limits, broken at the picture cuts."""
+    max_chars, lines = cap_dsp.limits(style=style, vertical=ir.height > ir.width, look=look)
+    cuts = sorted({c.tl_in_f / ir.fps_float for c in ir.video_clips() if c.track_index == 1 and c.tl_in_f > 0})
+    return cap_dsp.build_cues(words, max_chars=max_chars, lines=lines, fps=ir.fps, cuts=cuts, duration=ir.duration_s)
 
 
 def parse_srt(srt_path: str | Path) -> list[dict[str, Any]]:
@@ -73,10 +70,7 @@ def make_srt_from_ir(
                 if w["w"].lower() == k.lower():
                     w["w"] = v
         store.add_vocabulary(list(fix.values()))
-    vertical = ir.height > ir.width
-    max_chars, lines = cap_dsp.limits(style=style, vertical=vertical, look=look)
-    cuts = sorted({c.tl_in_f / ir.fps_float for c in ir.video_clips() if c.track_index == 1 and c.tl_in_f > 0})
-    cues = cap_dsp.build_cues(words, max_chars=max_chars, lines=lines, fps=ir.fps, cuts=cuts, duration=ir.duration_s)
+    cues = timeline_cues(ir, words, style=style, look=look)
     p = write_srt(cues, out_srt)
     return {"srt": config.nle_path(p), "cues": len(cues), "style": style, "sample": cues[:4]}
 

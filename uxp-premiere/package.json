@@ -1,10 +1,10 @@
 {
   "name": "claudio-uxp-premiere",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "private": true,
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/bridge.test.mjs test/safety.test.mjs"
+    "test": "node --test test/bridge.test.mjs test/safety.test.mjs test/v224.test.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.24.0",

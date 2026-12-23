@@ -107,12 +107,12 @@ function formatElapsed(ms: number): string {
 const LOCAL_ACTION_META: Record<string, { title: string; start: string }> = {
   index: { title: "Analisando brutos", start: "Varrendo vídeos, áudio e fala para o índice local…" },
   describe: { title: "Decupando na RTX 3060", start: "Conectando ao Ollama / Wake-on-LAN…" },
-  stereo: { title: "Corrigindo estéreo", start: "Exportando XML da sequência ativa…" },
-  clean_speech: { title: "Limpando falas e pausas", start: "Exportando XML da sequência ativa…" },
-  sfx: { title: "Aplicando SFX nos cortes", start: "Exportando XML da sequência ativa…" },
-  flatten: { title: "Desaninhando sequência", start: "Exportando XML da sequência ativa…" },
-  captions_srt: { title: "Gerando legendas SRT", start: "Exportando XML da sequência ativa…" },
-  qc: { title: "QC antes de exportar", start: "Exportando XML da sequência ativa…" },
+  stereo: { title: "Corrigindo estéreo", start: "Lendo a sequência aberta…" },
+  clean_speech: { title: "Limpando falas e pausas", start: "Lendo a sequência aberta…" },
+  sfx: { title: "Aplicando SFX nos cortes", start: "Lendo a sequência aberta…" },
+  flatten: { title: "Desaninhando sequência", start: "Lendo a sequência aberta…" },
+  captions_srt: { title: "Gerando legendas SRT", start: "Lendo a sequência aberta…" },
+  qc: { title: "QC antes de exportar", start: "Lendo a sequência aberta…" },
   multicam_sync: { title: "Sincronizando multicam", start: "Lendo áudio das câmeras…" },
   autocut: { title: "Corte automático multicam", start: "Analisando microfone ativo…" },
 };
@@ -235,14 +235,6 @@ function jobRootFromProject(proj: string | null): string | null {
   return parts.join("/");
 }
 
-function backupXmlPath(proj: string | null, seq: string | null): string | null {
-  if (!proj || !seq) return null;
-  const dir = proj.replace(/\\/g, "/").replace(/\/[^/]+$/, "");
-  const safe = seq.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60);
-  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  return `${dir}/claudio_backups/${safe}_${stamp}.xml`;
-}
-
 function formatTimecode(sec: number): string {
   const s = Math.max(0, Number(sec) || 0);
   const h = Math.floor(s / 3600);
@@ -349,11 +341,11 @@ function appendArtifactCard(artifact: { id?: string; kind: string; label: string
         body: JSON.stringify(artifact),
       });
       const data = await r.json();
-      if (r.ok) {
+      if (r.ok && data.ok !== false) {
         btn.textContent = "Aplicado";
         btn.classList.add("done");
       } else {
-        btn.textContent = `Erro: ${data.detail || "falhou"}`;
+        btn.textContent = `Erro: ${data.detail || data.note || data.error || "falhou"}`;
       }
     } catch {
       btn.textContent = "Sem daemon";
@@ -677,32 +669,17 @@ async function runLocalAction(action: string) {
   if (!root) return appendMessage("meta", "Salve ou abra um projeto no Premiere primeiro.");
 
   const meta = LOCAL_ACTION_META[action] || { title: action, start: `Executando ${action}…` };
-  const needsXml = ["stereo", "clean_speech", "sfx", "flatten", "captions_srt"].includes(action);
-  let xml_path: string | null = null;
-  if (action === "qc" && !currentSequence) {
+  const needsSequence = ["stereo", "clean_speech", "sfx", "flatten", "captions_srt", "qc"].includes(action);
+  if (needsSequence && !currentSequence) {
     return appendMessage("meta", "Abra uma sequência ativa na timeline primeiro.");
   }
-  if (needsXml) {
-    xml_path = backupXmlPath(currentProject, currentSequence);
-    if (!xml_path) return appendMessage("meta", "Abra uma sequência ativa na timeline primeiro.");
-    setActivity(true, meta.title, 0.08, "Exportando XML da sequência ativa no Premiere…");
-    appendToolRow(`${meta.title} (local, sem crédito)`, "Exportando XML da sequência ativa no Premiere…");
-    try {
-      await bridge.exportActiveXml(xml_path);
-    } catch (err: any) {
-      finishActiveToolRow();
-      setActivity(false);
-      return appendMessage("meta", `Não exportei a sequência: ${err?.message || err}`);
-    }
-  } else {
-    setActivity(true, meta.title, 0.02, meta.start);
-    appendToolRow(`${meta.title} (local, sem crédito)`, meta.start);
-  }
+  setActivity(true, meta.title, 0.02, meta.start);
+  appendToolRow(`${meta.title} (local, sem crédito)`, meta.start);
   try {
     const r = await daemonFetch(`/api/actions/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job_root: root, xml_path }),
+      body: JSON.stringify({ job_root: root }),
     });
     const data = await r.json();
     finishActiveToolRow();
@@ -724,6 +701,22 @@ async function runLocalAction(action: string) {
       return appendMessage(
         "assistant",
         `**Decupagem ${data.engine || "VLM"}**${wake}\n- ${data.clips_curated ?? 0} clipes avaliados\n- ${data.total_heroes ?? 0} hero shots (★4–5)\n- ${data.total_rejected ?? 0} trechos descartados${warn}`,
+      );
+    }
+    if (data.native) {
+      const list = (title: string, rows: any) =>
+        Array.isArray(rows) && rows.length
+          ? `\n- **${title}:**${rows.slice(0, 12).map((x: any) => `\n  - ${x}`).join("")}${rows.length > 12 ? `\n  - e mais ${rows.length - 12}` : ""}`
+          : "";
+      const seqName = data.sequence_name || data.sequence || "";
+      return appendMessage(
+        "assistant",
+        `**${meta.title}: ${data.ok ? "pronto" : "terminou com problemas"}**${seqName ? ` em \`${seqName}\`` : ""}` +
+          (data.note ? `\n- ${data.note}` : "") +
+          (data.format_mismatch ? `\n- ${data.format_mismatch}` : "") +
+          list("Não aplicado", data.not_applied) +
+          list("Ficou só na sequência original", data.not_carried) +
+          list("Falhas", data.failures),
       );
     }
     if (action === "sfx") {
@@ -793,7 +786,13 @@ async function runSearch() {
       `<div class="hit-top"><span class="hit-clip">${escapeHtml(h.clip || "")}</span>` +
       `<span class="hit-tc">${formatTimecode(Number(h.s || 0))}</span></div>` +
       `<div class="hit-text">${escapeHtml(h.text || h._src)}</div>`;
-    row.onclick = () => bridge.openInSource(h.nle_path || h.path, Number(h.s || 0), Number(h.e || (Number(h.s || 0) + 2)));
+    row.onclick = async () => {
+      try {
+        await bridge.openInSource(h.nle_path || h.path, Number(h.s || 0), Number(h.e || (Number(h.s || 0) + 2)));
+      } catch (err: any) {
+        appendMessage("meta", `Não abri o clipe no Source: ${err?.message || err}`);
+      }
+    };
     box.appendChild(row);
   }
 }
@@ -809,7 +808,7 @@ async function sendChat(overrideText?: string) {
   persistSelection(provider, model, true);
   setActivity(true, `${provider}/${model}`, null, "Enviando contexto e iniciando resposta…");
   try {
-    await daemonFetch("/api/chat/send", {
+    const r = await daemonFetch("/api/chat/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -820,6 +819,11 @@ async function sendChat(overrideText?: string) {
         project: currentProject,
       }),
     });
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      setActivity(false);
+      appendMessage("meta", `Não enviei a mensagem: ${data.detail || `erro ${r.status}`}`);
+    }
   } catch (err: any) {
     setActivity(false);
     appendMessage("meta", `Erro ao enviar: ${err?.message || err}`);

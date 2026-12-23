@@ -24,16 +24,20 @@ THUMB_STEP = 2.0
 THUMB_W = 256
 
 
-def _analyze_audio(source_path: str, blob_dir: Path, info: MediaInfo) -> tuple[dict[str, Any] | None, np.ndarray | None]:
+def _analyze_audio(source_path: str, blob_dir: Path, info: MediaInfo, force: bool = False) -> tuple[dict[str, Any] | None, np.ndarray | None]:
     if not info.audio_streams:
         return None, None
     pcm = blob_dir / "a16.pcm"
     wav = blob_dir / "a16.wav"
-    if not pcm.is_file():
+    if force or not pcm.is_file():
+        # Decode to a side file: an interrupted run must never leave a truncated a16.pcm to be reused
+        tmp = blob_dir / "a16.pcm.part"
         config.run_cmd([
             "ffmpeg", "-y", "-loglevel", "error", "-i", source_path,
-            "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", str(pcm),
+            "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", str(tmp),
         ])
+        os.replace(tmp, pcm)
+        wav.unlink(missing_ok=True)
     x = np.fromfile(pcm, np.int16).astype(np.float32) / 32768.0
     hop = int(SR * HOP)
     n = len(x) // hop
@@ -61,11 +65,13 @@ def _analyze_audio(source_path: str, blob_dir: Path, info: MediaInfo) -> tuple[d
     # Lightweight wav for STT tools
     if not wav.is_file():
         import wave
-        with wave.open(str(wav), "wb") as wf:
+        tmp_wav = blob_dir / "a16.wav.part"
+        with wave.open(str(tmp_wav), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(SR)
             wf.writeframes(pcm.read_bytes())
+        os.replace(tmp_wav, wav)
     return {
         "noise_floor_db": round(floor, 1),
         "silence_threshold_db": round(thr, 1),
@@ -161,6 +167,31 @@ def _analyze_picture(source_path: str, blob_dir: Path, info: MediaInfo) -> dict[
     }
 
 
+def _transcribe(
+    cid: str, store: JobStore, bdir: Path, audio_meta: dict[str, Any],
+    language: str | None, vocabulary: str | None, engine: str | None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Transcribe the cached wav into the store -> (speech_meta, engine, error)."""
+    try:
+        res = stt_mod.transcribe(bdir / "a16.wav", language=language, vocabulary=vocabulary, engine=engine)
+        words = res["words"]
+        rms = bdir / "rms_db.npy"
+        if rms.is_file():
+            words = stt_mod.align_words_to_voice(words, np.load(rms), HOP, audio_meta["silence_threshold_db"])
+        store.replace_words(cid, words)
+        meta = {"language": res["language"], "n_words": len(words), "text_preview": res["text"][:300]}
+        return meta, res["engine"], res.get("stt_error")
+    except Exception as e:
+        return None, None, str(e)[:200]
+
+
+def _needs_stt(rec: dict[str, Any]) -> bool:
+    """Indexed clip whose audio never got a transcript: STT failed, or it was indexed with skip_stt."""
+    speech = rec["speech"]
+    # An error next to a real transcript means a fallback engine did the job: nothing to redo
+    return bool(rec["audio"]) and (speech is None or bool(rec["stt_error"] and not speech.get("n_words")))
+
+
 def index_clip(
     path: str | Path,
     store: JobStore,
@@ -181,7 +212,22 @@ def index_clip(
     cid = content_id(lp)
     existing = store.get_clip(cid)
     if existing and existing["indexed_at"] and not force:
-        return existing
+        if existing["path"] != lp and not os.path.isfile(existing["path"]):
+            # Same content at a new place (moved/renamed job): follow the file instead of keeping a dead path
+            store.relocate_clip(cid, lp)
+            existing = store.get_clip(cid) or existing
+        if skip_stt or not _needs_stt(existing):
+            return existing
+        progress("speech", 0.75)
+        bdir = store.blob_dir(cid)
+        if not (bdir / "a16.wav").is_file():
+            src = store.get_proxy(lp) or find_local_proxy(lp) or lp
+            _analyze_audio(src, bdir, existing["info"])
+        speech, eng, err = _transcribe(cid, store, bdir, existing["audio"], language, vocabulary, stt_engine)
+        store.upsert_clip(existing["info"], audio=existing["audio"], picture=existing["picture"],
+                          speech=speech, stt_engine=eng, stt_error=err, indexed=True)
+        progress("done", 1.0)
+        return store.get_clip(cid) or {}
 
     progress("probe", 0.05)
     info = probe_media(lp, cid=cid)
@@ -190,7 +236,7 @@ def index_clip(
     bdir = store.blob_dir(cid)
 
     progress("audio", 0.15)
-    audio_meta, rms_db = _analyze_audio(source, bdir, info)
+    audio_meta, _ = _analyze_audio(source, bdir, info, force=force)
 
     progress("picture", 0.45)
     pic_meta = _analyze_picture(source, bdir, info)
@@ -211,17 +257,7 @@ def index_clip(
     stt_err = None
     if not skip_stt and audio_meta and (bdir / "a16.wav").is_file():
         progress("speech", 0.75)
-        try:
-            res = stt_mod.transcribe(bdir / "a16.wav", language=language, vocabulary=vocabulary, engine=stt_engine)
-            words = res["words"]
-            if rms_db is not None:
-                words = stt_mod.align_words_to_voice(words, rms_db, HOP, audio_meta["silence_threshold_db"])
-            store.replace_words(cid, words)
-            eng = res["engine"]
-            stt_err = res.get("stt_error")
-            speech_meta = {"language": res["language"], "n_words": len(words), "text_preview": res["text"][:300]}
-        except Exception as e:
-            stt_err = str(e)[:200]
+        speech_meta, eng, stt_err = _transcribe(cid, store, bdir, audio_meta, language, vocabulary, stt_engine)
 
     store.upsert_clip(
         info,
@@ -278,7 +314,8 @@ def index_folder(
                 progress("index", overall, f"{_pref} — {desc}")
 
             try:
-                existed = (not force) and bool((store.get_clip(content_id(config.local_path(str(f)))) or {}).get("indexed_at"))
+                prev = store.get_clip(content_id(config.local_path(str(f)))) or {}
+                existed = (not force) and bool(prev.get("indexed_at")) and (skip_stt or not _needs_stt(prev))
                 rec = index_clip(
                     f, store, language=language, vocabulary=vocabulary,
                     force=force, skip_stt=skip_stt, progress=_sub,
@@ -286,6 +323,8 @@ def index_folder(
                 if existed:
                     cached += 1
                     progress("index", (i + 1) / max(total, 1), f"{prefix} — já indexado (cache)")
+                if rec.get("stt_error") and _needs_stt(rec):
+                    errors.append(f"{nm}: transcrição falhou ({rec['stt_error']}); rode de novo para tentar só a fala")
                 if rec.get("speech") and (rec["speech"].get("n_words") or 0) > 0:
                     with_speech += 1
                 done += 1
@@ -350,14 +389,17 @@ def ingest_card(
         progress(idx / max(len(plan), 1), src.name)
         src_hash = full_xxhash64(src)
         target = dst
-        if target.exists():
+        n, already = 2, False
+        while target.exists():
+            # Compare with every copy of that name, not just the first: a card offloaded twice adds nothing
             if full_xxhash64(target) == src_hash:
-                skipped.append(str(target))
-                continue
-            n = 2
-            while target.exists():
-                target = dst.parent / f"CARD_{n}" / dst.name
-                n += 1
+                already = True
+                break
+            target = dst.parent / f"CARD_{n}" / dst.name
+            n += 1
+        if already:
+            skipped.append(str(target))
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(target.suffix + ".part")
         shutil.copy2(src, tmp)

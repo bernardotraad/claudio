@@ -12,6 +12,7 @@ Serves:
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from claudio.media import clip_search, describe, indexer
 from claudio.media.store import JobStore
 from claudio.motion import captions_render
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
+from claudio.timeline import native
 from claudio.timeline.uxp_bridge import uxp_timeline_to_ir
 from claudio.timeline.validate import editorial_warnings
 
@@ -168,6 +170,8 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
                 msg = await ws.receive_json()
                 await hub.handle_premiere_message(msg)
         except WebSocketDisconnect:
+            pass
+        finally:
             await hub.detach_premiere(ws)
 
     @app.websocket("/ws/panel")
@@ -181,6 +185,8 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
                 if msg.get("type") == "ping":
                     await ws.send_json({"type": "pong"})
         except WebSocketDisconnect:
+            pass
+        finally:
             hub.detach_panel(ws)
 
     @app.post("/api/premiere/rpc")
@@ -241,6 +247,16 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
             "autocut": "Corte automático multicam",
         }
         act_title = ACTION_TITLES.get(action, action)
+        loop_ = asyncio.get_running_loop()
+
+        def _call(method: str, params: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
+            """Premiere RPC for code running in a worker thread."""
+            return asyncio.run_coroutine_threadsafe(hub.call_premiere(method, params or {}, timeout=timeout), loop_).result()
+
+        def _beside_project(name: str) -> Path:
+            return Path(config.local_path(str(hub.state["project"]))).parent / name
+
+        live = not payload.get("xml_path")
 
         async def _step(frac: float, detail: str, state: str = "running") -> None:
             await hub.emit_progress(action, frac, detail, state=state, title=act_title)
@@ -293,6 +309,37 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
                 )
                 await _step(1.0, f"{res.get('clips_curated', 0)} clipes decupados", state="done")
                 return res
+
+            if live and action in ("stereo", "sfx", "flatten", "clean_speech", "multicam_sync", "autocut"):
+                if not hub.is_premiere_connected:
+                    raise HTTPException(503, "Premiere desconectado: abra o painel do Cláudio no Premiere.")
+                if action in ("sfx", "clean_speech") and not (job_root and hub.state.get("project")):
+                    raise HTTPException(400, "Salve o projeto no Premiere antes.")
+                await _step(0.2, "Trabalhando direto na sequência aberta…")
+                store = JobStore(job_root) if job_root else None
+                if action == "stereo":
+                    res = await asyncio.to_thread(native.stereo_fix, _call, normalize=bool(payload.get("normalize", False)))
+                elif action == "sfx":
+                    res = await asyncio.to_thread(native.add_sfx, _call, store, _beside_project("claudio_sfx"))
+                elif action == "flatten":
+                    res = await asyncio.to_thread(native.flatten, _call)
+                elif action == "clean_speech":
+                    assert store is not None
+                    res = await asyncio.to_thread(native.clean_speech, _call, store, pace=payload.get("pace", "apertado"), zoom=bool(payload.get("zoom", False)))
+                elif action == "autocut":
+                    if not payload.get("cameras") or not payload.get("mics"):
+                        raise HTTPException(400, "cameras e mics obrigatórios")
+                    res = await asyncio.to_thread(
+                        native.auto_cut, _call, payload["cameras"], payload["mics"], min_hold=float(payload.get("min_hold", 2.0)),
+                        max_hold=float(payload.get("max_hold", 12.0)), margin_db=float(payload.get("margin_db", 6.0)))
+                else:
+                    ir, rep = await asyncio.to_thread(
+                        multicam.sync_cameras_to_ir, payload.get("cameras") or {}, external_audio=payload.get("external_audio"),
+                        proxies=payload.get("proxies"), labels=payload.get("labels"))
+                    res = {**rep, **await asyncio.to_thread(native.build, _call, ir, target="new")}
+                ok = res.get("ok", True) is not False
+                await _step(1.0 if ok else 0.0, "Pronto no Premiere" if ok else "Terminou com avisos: confira", state="done" if ok else "error")
+                return {**res, "ok": ok, "native": True}
 
             if action == "qc":
                 ir = None
@@ -373,20 +420,7 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
                     raise HTTPException(400, "job_root obrigatório")
                 await _step(0.40, "Mapeando transcrição, pausas e retakes em A1…")
                 ir = read_fcp7(xml)
-                store = JobStore(job_root)
-                F = ir.fps_float
-                spans = []
-                for c in sorted((x for x in ir.audio_clips() if x.track_index == 1 and x.enabled), key=lambda x: x.tl_in_f):
-                    rec = store.get_clip_by_path(c.path)
-                    if not rec:
-                        continue
-                    tl_s = c.tl_in_f / F
-                    ws = [
-                        {"w": w["w"], "s": tl_s + (w["s"] - c.src_in_s), "e": tl_s + (w["e"] - c.src_in_s)}
-                        for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_out_s)
-                    ]
-                    if ws:
-                        spans.append({"a": tl_s, "b": c.tl_out_f / F, "words": ws, "path": c.path, "off": c.src_in_s - tl_s})
+                spans = cleanup.speech_spans(ir, JobStore(job_root))
                 await _step(0.75, "Aplicando cortes de pausa, crossfades e marcadores…")
                 new_ir, rep = await asyncio.to_thread(
                     cleanup.apply_clean_speech, ir, spans, pace=payload.get("pace", "apertado"), zoom=bool(payload.get("zoom", False))
@@ -478,10 +512,15 @@ def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> F
             elif kind == "srt":
                 res = await hub.call_premiere("addCaptionTrack", {"path": path})
             elif kind == "mogrt_plan":
-                res = await hub.call_premiere("placeMogrts", {"plan_path": path})
+                plan_file = Path(config.local_path(str(path)))
+                if not plan_file.is_file():
+                    raise HTTPException(404, f"Plano de MOGRT não encontrado: {plan_file.name}")
+                plan = json.loads(plan_file.read_text(encoding="utf-8"))
+                res = await hub.call_premiere("placeMogrts", {"plan": plan}, timeout=300.0)
             else:
                 raise HTTPException(400, f"Tipo de artefato desconhecido: {kind}")
-            return {"ok": True, **res}
+            # The plugin's own verdict wins: "ok" here used to hide a failed placement
+            return {**res, "ok": res.get("ok", True) is not False}
 
         raise HTTPException(404, f"Ação desconhecida: {action}")
 

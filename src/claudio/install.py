@@ -24,7 +24,11 @@ def package_uxp_ccx(out_ccx: str | Path | None = None, rebuild: bool = False) ->
     """Build uxp-premiere/dist and package it into an Adobe UPIA-compatible .ccx archive (ZIP_STORED, <pluginId>/ root)."""
     uxp_dir = repo_uxp_dir()
     dist_dir = uxp_dir / "dist"
-    if rebuild or not (dist_dir / "manifest.json").is_file():
+    built = dist_dir / "manifest.json"
+    sources = [f for f in (*uxp_dir.glob("*.*"), *(uxp_dir / "src").rglob("*")) if f.is_file() and f.suffix != ".ccx"]
+    # A dist older than the sources used to be packaged as if it were current
+    stale = not built.is_file() or max(f.stat().st_mtime for f in sources) > built.stat().st_mtime
+    if rebuild or stale:
         npm = shutil.which("npm")
         if not npm:
             raise RuntimeError("npm não encontrado para compilar uxp-premiere")

@@ -236,6 +236,40 @@ def storyboard_from_ir(ir: TimelineIR) -> Image.Image:
     return out
 
 
+def multicam_monitor(ir: TimelineIR, start: float, end: float, n: int = 6, width: int = 300) -> tuple[Image.Image, list[float]]:
+    """One row per video track, one column per moment: what every angle saw at the same instant."""
+    F = ir.fps_float
+    end = min(end, ir.duration_s)
+    if end <= start:
+        raise ValueError("trecho vazio: confira start e end")
+    ts = [start + (k + 0.5) * (end - start) / n for k in range(n)]
+    height = int(width * 9 / 16)
+    clips = [c for c in ir.video_clips() if c.path and c.kind == "video"]
+    rows = []
+    for tr in sorted({c.track_index for c in clips}):
+        mine = [c for c in clips if c.track_index == tr]
+        if not any(c.tl_in_f / F < end and c.tl_out_f / F > start for c in mine):
+            continue
+        row = []
+        for t in ts:
+            c = next((x for x in mine if x.tl_in_f <= t * F < x.tl_out_f), None)
+            tile = Image.new("RGB", (width, height), (8, 8, 8))
+            if c:
+                im = grab(c.path, c.src_in_s + (t - c.tl_in_f / F) * c.speed, width, int(c.rotation_deg))
+                im.thumbnail((width, height))
+                tile.paste(im, ((width - im.width) // 2, (height - im.height) // 2))
+            _label(tile, [f"V{tr} {c.name[:24] if c else 'sem imagem'}", f"{t:.1f}s"], _font(12))
+            row.append(tile)
+        rows.append(row)
+    if not rows:
+        raise ValueError("nenhum ângulo cobre esse trecho")
+    out = Image.new("RGB", (width * n, height * len(rows)))
+    for y, row in enumerate(rows):
+        for x, im in enumerate(row):
+            out.paste(im, (x * width, y * height))
+    return out, [round(t, 2) for t in ts]
+
+
 def cut_edge_strip(ir: TimelineIR, max_shots: int = 16) -> Image.Image:
     """Render a 3-frame Cut-Edge Strip (IN · MID · OUT) per active shot so every edit boundary can be inspected visually.
 

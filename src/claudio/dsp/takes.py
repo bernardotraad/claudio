@@ -415,7 +415,17 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
         info = get_info(sh["path"])
         s_in = float(sh.get("in", 0.0))
         s_out = float(sh.get("out", info.duration))
-        avail = max(1, int(math.floor((s_out - s_in) * F + 0.02)))
+        speed = float(sh.get("speed", 1.0) or 1.0) if not info.is_still else 1.0
+        if speed <= 0:
+            raise ValueError(f"shot {i}: speed deve ser maior que 0 (recebi {speed})")
+        if info.is_still:
+            # A still has no duration of its own: it lasts what the edit asks (len, out-in, or the pace)
+            s_in, still_s = 0.0, float(sh.get("len") or (float(sh["out"]) - float(sh.get("in", 0.0)) if "out" in sh else 0.0))
+            avail = int(round(still_s * F)) if still_s > 0 else int(round(float(sh.get("beats", PACE_BEATS.get(pace, 2.0))) * beat_f))
+            avail = max(1, avail)
+            s_out = avail / F
+        else:
+            avail = max(1, int(math.floor((s_out - s_in) / speed * F + 0.02)))
         audio_role = sh.get("audio", "dialogue")
         keep = bool(sh.get("keep", audio_role == "dialogue"))
 
@@ -423,7 +433,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
             length = avail
             if grid:
                 nxt = [g for g in grid if g >= t + length]
-                room = int((info.duration - s_out) * F)
+                room = int((info.duration - s_out) / speed * F) if not info.is_still else int(beat_f)
                 if nxt and nxt[0] - (t + length) <= min(beat_f, room):
                     length = nxt[0] - t
         else:
@@ -439,12 +449,13 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
             else:
                 length = min(avail, max(1, int(round(desired))))
 
-        max_avail = max(1, int(info.duration * F) - int(s_in * F)) if not info.is_still else length
+        max_avail = max(1, int((info.duration - s_in) / speed * F + 0.02)) if not info.is_still else length
         length = max(1, min(length, max_avail))
-        extra = (s_out - s_in) - length / F
+        used_s = length / F * speed
+        extra = (s_out - s_in) - used_s
         anchor = sh.get("anchor", "center")
-        src_in = s_in if (keep or anchor == "start" or extra <= 0) else (s_out - length / F if anchor == "end" else s_in + extra / 2.0)
-        src_out = src_in + length / F
+        src_in = s_in if (keep or anchor == "start" or extra <= 0) else (s_out - used_s if anchor == "end" else s_in + extra / 2.0)
+        src_out = src_in + used_s
 
         rf = Reframe(
             subject_x=float(sh.get("subject_x", sh.get("reframe_x", 0.5))),
@@ -457,7 +468,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
         lead_s = min(lead_s, src_in, t / F)
         tail_s = min(tail_s, max(0.0, info.duration - src_out))
         is_split = lead_s > 1e-3 or tail_s > 1e-3
-        grp = f"shot-{i}" if (audio_role != "mute" and info.audio_channels > 0 and not is_split) else None
+        grp = f"shot-{i}" if (audio_role != "mute" and info.audio_channels > 0 and not is_split and speed == 1.0) else None
 
         shot_meta = {k: sh[k] for k in ("shot_scale", "camera_motion", "camera", "vlm_rating", "act") if k in sh}
         if "camera" in shot_meta and "camera_motion" not in shot_meta:
@@ -478,7 +489,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 rotation_deg=shot_rot,
                 fit_mode=sh.get("fit_mode", "cover"),
                 reframe=rf,
-                speed=float(sh.get("speed", 1.0)),
+                speed=speed,
                 linked_group=grp,
                 meta=shot_meta,
             ),
@@ -490,7 +501,9 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
         for alt in (sh.get("alternates") or []):
             alt_items.append((t, t + length, alt))
 
-        if audio_role != "mute" and info.audio_channels > 0:
+        if speed != 1.0 and audio_role != "mute" and info.audio_channels > 0:
+            warns.append(f"shot {i}: áudio original removido (velocidade {speed * 100:g}%)")
+        elif audio_role != "mute" and info.audio_channels > 0:
             try:
                 st_kind = analyze_channel_layout(info.path, src_in, src_out)["kind"]
             except Exception:
@@ -543,7 +556,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
                 break
             info = get_info(c["path"])
             cin, cout = float(c.get("in", 0.0)), float(c.get("out", info.duration))
-            avail = max(1, int(math.floor((cout - cin) * F + 0.02)))
+            avail = (b - pos) if info.is_still else max(1, int(math.floor((cout - cin) * F + 0.02)))
             left = len(r_clips) - c_i + 1
             desired = (b - pos) if c_i == len(r_clips) else int(round((b - pos) / left))
             end = min(pos + desired, pos + avail, b)
@@ -636,7 +649,7 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
             ainfo = get_info(alt["path"])
             acin = float(alt.get("in", 0.0))
             acout = float(alt.get("out", ainfo.duration))
-            alen = min(at_out - at_in, max(1, int(math.floor((acout - acin) * F + 0.02))))
+            alen = (at_out - at_in) if ainfo.is_still else min(at_out - at_in, max(1, int(math.floor((acout - acin) * F + 0.02))))
             lane = next((li for li, end_f in enumerate(alt_lanes) if end_f <= at_in), None)
             if lane is None:
                 lane = len(alt_lanes)
@@ -758,6 +771,7 @@ def make_selects_ir(
     include_speech: bool = True,
     include_broll: bool = True,
     paths: list[str] | None = None,
+    adjust: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[TimelineIR, list[str]]:
     """Build a contiguous Selects TimelineIR combining winning speech takes + clean/hero b-roll windows with markers."""
     from claudio.media import describe as desc_mod
@@ -818,6 +832,8 @@ def make_selects_ir(
     edit_spec: dict[str, Any] = {"name": name, "aspect": aspect, "shots": shots}
     if fps:
         edit_spec["fps"] = fps
+    if adjust:
+        edit_spec = adjust(edit_spec)
     ir, warns = fit_edit_to_ir(edit_spec, store=store)
 
     # Attach marker at the exact timeline start of each selected clip

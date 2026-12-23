@@ -163,6 +163,12 @@ def _sentences(W: list[dict[str, Any]], pause: float = 1.0) -> list[tuple[int, i
     return out
 
 
+def group_sentences(words: list[dict[str, Any]], pause: float = 1.0) -> list[dict[str, Any]]:
+    """Whole sentences with their times: [{id, s, e, text}]."""
+    return [{"id": k, "s": round(words[b]["s"], 3), "e": round(words[e - 1]["e"], 3), "text": _text(words, b, e)}
+            for k, (b, e) in enumerate(_sentences(words, pause), 1)]
+
+
 def blocks(W: list[dict[str, Any]], max_chars: int = 26, lines: int = 1, max_words: int | None = None) -> list[tuple[int, int]]:
     cap = max_chars * lines
     out: list[tuple[int, int]] = []

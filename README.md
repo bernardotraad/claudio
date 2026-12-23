@@ -12,6 +12,8 @@ Na **v2**, o Cláudio foi reconstruído do zero para rodar **nativamente no macO
 
 ## O que o Cláudio v2 faz
 
+- **Mini entrevista antes de montar:** o Cláudio olha o material e pergunta só o que falta: 4K ou 1080p, 16:9 ou 9:16, com ou sem legenda, e se alguma câmera filmada de lado precisa ser virada. As respostas ficam salvas por edição.
+- **Sem XML do começo ao fim:** estéreo, limpeza de fala, SFX, multicam, corte automático, câmera lenta e desaninhar trabalham na sequência aberta. O que o Premiere não deixa o plugin refazer (velocidade, crossfade de áudio, Lumetri, MOGRT) é listado na resposta.
 - **Montagem nativa direto no Premiere (zero XML, zero clipe duplicado):** reaproveita os clipes que já estão nos seus bins, aplica In/Out exatos, escala/rotação corretas (verticais de câmera em `0°` + escala; horizontais em `9:16` com `90°` + escala), J/L-cuts de áudio sem cortar a V1, alternativas desativadas em trilha superior e marcadores — tudo com `Cmd+Z` / `Ctrl+Z` atômico.
 - **Painel nativo no Premiere (`Cláudio v2`, UXP Manifest v5):** substitui a extensão CEP antiga e o `premiere-pro-mcp`. Funciona em 3 abas (**Chat**, **Fluxo** com ações locais que não gastam crédito de IA, e **Buscar** por fala/notas/imagem clicando para abrir no Source Monitor) + aba **Provedores**.
 - **Escolha seu provedor de IA (sem chave de API extra):** use suas contas já logadas via CLI — **Claude Code** (`/login`), **Gemini 4 via Antigravity CLI (`agy`)**, **ChatGPT/Codex CLI** ou **Ollama local** (ex.: `gemma4:12b` numa RTX 3060, inclusive com Wake-on-LAN via Home Assistant). Chaves de API continuam suportadas como fallback opcional.

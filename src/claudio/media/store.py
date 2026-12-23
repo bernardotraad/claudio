@@ -298,6 +298,20 @@ class JobStore:
             row = conn.execute("SELECT * FROM clips WHERE path = ?", (lp,)).fetchone()
             return self._row_to_clip(row) if row else None
 
+    def relocate_clip(self, clip_id: str, path: str) -> None:
+        """Point an indexed clip at the new location of the same file."""
+        with self.tx() as conn:
+            row = conn.execute("SELECT info_json FROM clips WHERE clip_id = ?", (clip_id,)).fetchone()
+            if not row:
+                return
+            nle, name = config.nle_path(path), os.path.basename(path)
+            info = MediaInfo.model_validate_json(row["info_json"]).model_copy(
+                update={"path": path, "nle_path": nle, "name": name})
+            conn.execute(
+                "UPDATE clips SET path = ?, nle_path = ?, name = ?, info_json = ? WHERE clip_id = ?",
+                (path, nle, name, info.model_dump_json(), clip_id),
+            )
+
     def list_clips(self, indexed_only: bool = False) -> list[dict[str, Any]]:
         q = "SELECT * FROM clips" + (" WHERE indexed_at IS NOT NULL" if indexed_only else "") + " ORDER BY path"
         with self.tx() as conn:
@@ -457,6 +471,13 @@ class JobStore:
                 ),
             )
         return self.get_logs(clip_id)
+
+    def update_log(self, log_id: int, text: str, tags: list[str]) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE logs SET text = ?, norm_text = ?, tags_json = ? WHERE id = ?",
+                (text, normalize_pt(text + " " + " ".join(tags)), json.dumps(tags, ensure_ascii=False), log_id),
+            )
 
     def get_logs(self, clip_id: str) -> list[dict[str, Any]]:
         with self.tx() as conn:

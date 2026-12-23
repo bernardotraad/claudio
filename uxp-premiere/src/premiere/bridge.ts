@@ -19,6 +19,7 @@ export interface PremiereOperation {
     | "set_motion"
     | "set_clip_volume"
     | "set_volume_keyframes"
+    | "fill_channel"
     | "set_track_state"
     | "set_clip_enabled"
     | "list_sequences"
@@ -60,6 +61,19 @@ const baseNameOf = (p: string) => {
   return parts[parts.length - 1] || "";
 };
 const dbToPremiereLevel = (db: number) => Math.pow(10, (db - 15) / 20); // Premiere Level: 1.0 = +15 dB
+
+const premiereLevelToDb = (level: number) => 20 * Math.log10(Math.max(level, 1e-6)) + 15;
+const TICKS_PER_SECOND = 254016000000;
+
+/** Effects every clip carries; anything else is the editor's work and can't be rebuilt from scratch. */
+const FIXED_EFFECTS = /^(Motion|Movimento|Opacity|Opacidade|Time Remapping|Remapeamento de tempo|Volume|Channel Volume|Volume d[oe]s? cana(l|is)|Panner|Pan|Balance|Equil[íi]brio|Intrinsic.*)$/i;
+
+/** Param values come wrapped once or twice ({value: {value: n}}) depending on the Premiere build. */
+const unwrapValue = (kf: any): any => {
+  let v = kf;
+  for (let i = 0; i < 3 && v && typeof v === "object" && "value" in v; i++) v = v.value;
+  return v;
+};
 
 const STRUCTURAL_OPS = new Set([
   "overwrite_clip", "insert_clip", "move_clip", "trim_clip", "remove_clip", "set_clip_enabled", "duplicate_sequence",
@@ -576,23 +590,51 @@ export class PremiereBridge {
     const project = await ppro.Project.getActiveProject();
     const seq = await project?.getActiveSequence();
     if (!project || !seq) throw new Error("Abra uma sequência ativa para aplicar MOGRTs.");
-    const newVideoTrackIndex = await seq.getVideoTrackCount();
-    if (!seq.importMGT) {
+    const newVideoTrackIndex = Number(await seq.getVideoTrackCount());
+    const editor = ppro.SequenceEditor?.getEditor ? await ppro.SequenceEditor.getEditor(seq) : null;
+    if (typeof editor?.insertMogrtFromPath !== "function") {
       await this.ensureImported(project, plan.mogrt);
-      return {
-        ok: false,
-        placed: 0,
-        imported: true,
-        note: "Template MOGRT importado no bin, mas esta build UXP do Premiere não expõe seq.importMGT() para colocar blocos em lote.",
-      };
+      return { ok: false, placed: 0, imported: true, note: "Template importado no bin, mas este Premiere não deixa o plugin colocar MOGRTs na timeline." };
     }
     let placed = 0;
+    let filled = 0;
+    const problems: string[] = [];
     for (const blk of plan.blocks || []) {
-      const startTime = await ppro.TickTime.createWithSeconds(blk.start);
-      const clip = await seq.importMGT(plan.mogrt, startTime, newVideoTrackIndex, 0);
-      if (clip) placed++;
+      try {
+        const startTick = await ppro.TickTime.createWithSeconds(blk.start);
+        const endTick = await ppro.TickTime.createWithSeconds(blk.end);
+        let items: any[] = [];
+        project.lockedAccess
+          ? project.lockedAccess(() => { items = Array.from(editor.insertMogrtFromPath(plan.mogrt, startTick, newVideoTrackIndex, 0) || []); })
+          : (items = Array.from(editor.insertMogrtFromPath(plan.mogrt, startTick, newVideoTrackIndex, 0) || []));
+        if (!items.length) throw new Error("o Premiere não devolveu o clipe");
+        placed++;
+        const item = items[0];
+        const texts: Array<[any, string]> = [];
+        for (const comp of await this.getComponents(item)) {
+          for (const p of await this.getComponentParams(comp)) {
+            const names = await this.paramNamesOf(p);
+            if (names.some((n) => /^(Texto|Text|Source Text|Texto de origem)$/i.test(n))) texts.push([p, blk.text]);
+            else if (names.some((n) => /^Tempos$/i.test(n))) texts.push([p, blk.tempos]);
+          }
+        }
+        this.runTransaction(project, "Cláudio: Legenda MOGRT", (compound: any) => {
+          if (item.createSetEndAction) compound.addAction(item.createSetEndAction(endTick));
+          for (const [p, value] of texts) compound.addAction(p.createSetValueAction(p.createKeyframe(value), true));
+        });
+        if (texts.length > 0) filled++;
+      } catch (err: any) {
+        problems.push(`${Number(blk.start).toFixed(2)}s: ${err?.message || err}`);
+      }
     }
-    return { ok: placed > 0, placed, track: `V${newVideoTrackIndex + 1}` };
+    const total = (plan.blocks || []).length;
+    const ok = placed > 0 && placed === total && filled === placed && problems.length === 0;
+    return {
+      ok,
+      placed,
+      track: `V${newVideoTrackIndex + 1}`,
+      ...(ok ? {} : { note: `${placed}/${total} blocos colocados, ${filled} com o texto preenchido.${problems.length ? ` ${problems.slice(0, 3).join("; ")}` : ""}` }),
+    };
   }
 
   async openInSource(mediaPath: string, inS?: number, outS?: number): Promise<{ ok: boolean; name: string }> {
@@ -889,12 +931,37 @@ export class PremiereBridge {
           throw new Error(`Parâmetro Volume › Level não encontrado no clipe (componentes: ${chainDesc}).`);
         }
         const kfs = [];
+        const toMedia = await this.mediaClock(clip);
         for (const kf of op.keyframes || []) {
-          const tick = await ppro.TickTime.createWithSeconds(Number(kf.time_s));
+          const tick = await ppro.TickTime.createWithSeconds(toMedia(Number(kf.time_s)));
           kfs.push({ tick, level: dbToPremiereLevel(Number(kf.db)) });
         }
         if (kfs.length === 0) throw new Error("set_volume_keyframes exige ao menos um keyframe.");
         prepared.push({ op, levelParam, kfs });
+      } else if (op.op === "fill_channel") {
+        // One-sided audio (a lav on L or R) → both sides, in place, with Premiere's own audio effect
+        if (!seq) throw new Error("Nenhuma sequência ativa para fill_channel.");
+        const clip = await this.getTrackItemAt(seq, "audio", Number(op.audio_track ?? 0), Number(op.clip_index ?? 0));
+        const live = String(op.live_side || "").toUpperCase();
+        if (live !== "L" && live !== "R") throw new Error("fill_channel exige live_side 'L' ou 'R' (lado que tem som).");
+        const pattern = live === "L"
+          ? /^(Fill Right with Left|Preencher (a |o )?direit[ao] com (a |o )?esquerd[ao])$/i
+          : /^(Fill Left with Right|Preencher (a |o )?esquerd[ao] com (a |o )?direit[ao])$/i;
+        const present = [];
+        for (const comp of await this.getComponents(clip)) present.push(...(await this.componentNamesOf(comp)));
+        if (present.some((n) => pattern.test(n))) {
+          notes.push(`Clipe ${op.clip_index} de A${Number(op.audio_track ?? 0) + 1}: já estava preenchido nos dois lados.`);
+          continue;
+        }
+        const names: string[] = ppro.AudioFilterFactory?.getDisplayNames
+          ? Array.from((await ppro.AudioFilterFactory.getDisplayNames()) || []) as string[]
+          : [];
+        const effect = names.find((n) => pattern.test(String(n)));
+        if (!effect) throw new Error("Este Premiere não listou o efeito de preencher canal (Fill Left/Right).");
+        const component = await ppro.AudioFilterFactory.createComponentByDisplayName(effect, clip);
+        const chain = await clip.getComponentChain();
+        if (!component || !chain?.createAppendComponentAction) throw new Error(`Não consegui criar o efeito "${effect}".`);
+        prepared.push({ op, chain, component });
       } else {
         throw new Error(`Operação desconhecida em executeOps: ${String((op as any).op)}`);
       }
@@ -977,6 +1044,9 @@ export class PremiereBridge {
               compound.addAction(levelParam.createSetValueAction(kf, true));
               applied++;
             }
+          } else if (op.op === "fill_channel") {
+            compound.addAction(entry.chain.createAppendComponentAction(entry.component));
+            applied++;
           } else if (op.op === "set_volume_keyframes") {
             const p = entry.levelParam;
             if (p.createSetTimeVaryingAction) {
@@ -1020,11 +1090,207 @@ export class PremiereBridge {
   /**
    * Read the active Premiere timeline natively via UXP DOM — zero XML export needed.
    */
-  async readTimeline(): Promise<Record<string, any>> {
+  /** Timeline seconds → the clip's own media seconds, which is the clock Premiere keyframes live on. */
+  private async mediaClock(item: any): Promise<(timelineS: number) => number> {
+    const st = item.getStartTime ? await item.getStartTime() : item.start;
+    const inp = item.getInPoint ? await item.getInPoint() : null;
+    const speed = item.getSpeed ? Number(await item.getSpeed()) || 1 : 1;
+    const start = Number(st?.seconds ?? 0);
+    const srcIn = Number(inp?.seconds ?? 0);
+    return (t) => srcIn + (t - start) * speed;
+  }
+
+  private async rememberInOut(saved: Map<string, { clipItem: any; inS: number; outS: number }>, path: string, clipItem: any): Promise<void> {
+    if (saved.has(path) || typeof clipItem.getInPoint !== "function" || typeof clipItem.getOutPoint !== "function") return;
+    try {
+      const mt = this.ensurePpro().Constants?.MediaType?.ANY ?? 0;
+      const a = Number((await clipItem.getInPoint(mt))?.seconds);
+      const b = Number((await clipItem.getOutPoint(mt))?.seconds);
+      if (Number.isFinite(a) && Number.isFinite(b)) saved.set(path, { clipItem, inS: a, outS: b });
+    } catch {
+      /* no marks to preserve */
+    }
+  }
+
+  /** The build borrows each bin clip's In/Out; put back the marks the editor had there. */
+  private async restoreInOut(project: any, saved: Map<string, { clipItem: any; inS: number; outS: number }>): Promise<void> {
+    const ppro = this.ensurePpro();
+    const mt = ppro.Constants?.MediaType?.ANY ?? 0;
+    const todo: Array<{ clipItem: any; a: any; b: any }> = [];
+    for (const { clipItem, inS, outS } of saved.values()) {
+      try {
+        const a = Number((await clipItem.getInPoint(mt))?.seconds);
+        const b = Number((await clipItem.getOutPoint(mt))?.seconds);
+        // After clearing, a clip without marks reads back exactly what it had before
+        if (outS > inS && (Math.abs(a - inS) > 0.001 || Math.abs(b - outS) > 0.001)) {
+          todo.push({ clipItem, a: await ppro.TickTime.createWithSeconds(inS), b: await ppro.TickTime.createWithSeconds(outS) });
+        }
+      } catch {
+        /* clip vanished meanwhile */
+      }
+    }
+    if (todo.length === 0) return;
+    try {
+      this.runTransaction(project, "Cláudio: Devolver In/Out do editor", (compound: any) => {
+        for (const { clipItem, a, b } of todo) {
+          if (typeof clipItem.createSetInOutPointsAction === "function") compound.addAction(clipItem.createSetInOutPointsAction(a, b));
+        }
+      });
+    } catch {
+      /* marks are a courtesy; the build itself is fine */
+    }
+  }
+
+  /** A clone is born as "<name> Copy"; give it the edit's name (best effort: the build doesn't depend on it). */
+  private async renameSequence(project: any, seq: any, name: string): Promise<void> {
+    try {
+      const item = seq.getProjectItem ? await seq.getProjectItem() : null;
+      if (!item || typeof item.createSetNameAction !== "function") return;
+      this.runTransaction(project, "Cláudio: Nomear sequência", (compound: any) => {
+        compound.addAction(item.createSetNameAction(name));
+      });
+    } catch {
+      /* keeps the default name */
+    }
+  }
+
+  private async clearSequenceMarkers(project: any, seq: any): Promise<void> {
+    try {
+      const ms = await this.ensurePpro().Markers.getMarkers(seq);
+      const list = Array.from((await ms.getMarkers()) || []) as any[];
+      if (list.length === 0 || typeof ms.createRemoveMarkerAction !== "function") return;
+      this.runTransaction(project, "Cláudio: Limpar marcadores herdados", (compound: any) => {
+        for (const m of list) compound.addAction(ms.createRemoveMarkerAction(m));
+      });
+    } catch {
+      /* inherited markers are only noise */
+    }
+  }
+
+  private async disableAllVideo(project: any, seq: any): Promise<void> {
+    const items: any[] = [];
+    const count = Number(await seq.getVideoTrackCount());
+    for (let i = 0; i < count; i++) items.push(...(await this.getTrackItems(seq, "video", i)));
+    if (items.length === 0) return;
+    this.runTransaction(project, "Cláudio: Desativar ângulos originais", (compound: any) => {
+      for (const it of items) compound.addAction(it.createSetDisabledAction(true));
+    });
+  }
+
+  private async sequenceFormat(seq: any): Promise<{ width: number; height: number; fps: number | null; ticks_per_frame: number | null }> {
+    const size = seq.getFrameSize ? await seq.getFrameSize() : null;
+    const info = await this.readSequenceFps(seq);
+    const tb = Number(info.timebase);
+    return {
+      width: Number(size?.width ?? 0),
+      height: Number(size?.height ?? 0),
+      fps: info.fps,
+      ticks_per_frame: Number.isFinite(tb) && tb > 1e8 ? tb : null,
+    };
+  }
+
+  /** Give the target sequence the requested size/FPS, or refuse: a silent mismatch rotates and rescales the whole edit. */
+  private async applySequenceFormat(
+    project: any,
+    seq: any,
+    want: { width: number; height: number; fps_num: number; fps_den: number } | undefined,
+    empty: boolean
+  ): Promise<{ width: number; height: number; fps: number | null; ticks_per_frame: number | null; applied: boolean }> {
+    const ppro = this.ensurePpro();
+    const now = await this.sequenceFormat(seq);
+    if (!want) return { ...now, applied: false };
+    const wantTpf = Math.round((TICKS_PER_SECOND * want.fps_den) / want.fps_num);
+    const label = (f: { width: number; height: number; fps: number | null }) => `${f.width}x${f.height} @ ${f.fps ?? "?"} fps`;
+    const wantLabel = label({ width: want.width, height: want.height, fps: Math.round((want.fps_num / want.fps_den) * 1000) / 1000 });
+    const matches = (f: { width: number; height: number; fps: number | null; ticks_per_frame: number | null }) =>
+      (f.width === 0 || (f.width === want.width && f.height === want.height)) &&
+      (f.ticks_per_frame != null ? Math.abs(f.ticks_per_frame - wantTpf) < 2 : f.fps == null || Math.abs(f.fps - want.fps_num / want.fps_den) < 0.002);
+    if (matches(now)) return { ...now, applied: true };
+    if (!empty) {
+      throw new Error(`A sequência "${seq.name}" é ${label(now)} e a montagem pede ${wantLabel}. Ela já tem clipes, então não mudei o formato: use target="new".`);
+    }
+    if (typeof seq.getSettings !== "function" || typeof seq.createSetSettingsAction !== "function") {
+      throw new Error(`Este Premiere não deixa mudar o formato da sequência (está em ${label(now)}, a montagem pede ${wantLabel}).`);
+    }
+    const settings = await seq.getSettings();
+    const rect = await settings.getVideoFrameRect();
+    rect.width = want.width;
+    rect.height = want.height;
+    await settings.setVideoFrameRect(rect);
+    const rate = ppro.FrameRate.createWithValue(want.fps_num / want.fps_den);
+    try { rate.ticksPerFrame = wantTpf; } catch { /* some builds expose it read-only */ }
+    await settings.setVideoFrameRate(rate);
+    this.runTransaction(project, `Cláudio: Formato ${wantLabel}`, (compound: any) => {
+      compound.addAction(seq.createSetSettingsAction(settings));
+    });
+    const after = await this.sequenceFormat(seq);
+    if (!matches(after)) {
+      throw new Error(`Pedi ${wantLabel}, mas a sequência "${seq.name}" ficou em ${label(after)}. Montagem cancelada antes de colocar clipes.`);
+    }
+    return { ...after, applied: true };
+  }
+
+  /** Motion, opacity, volume and the names of any other effect on a placed clip. */
+  private async readClipEffects(item: any, kind: "video" | "audio"): Promise<Record<string, any>> {
+    const out: Record<string, any> = {};
+    const num = async (comp: RegExp, param: RegExp): Promise<any> => {
+      const p = await this.findComponentParam(item, comp, param);
+      return p?.getStartValue ? { p, v: unwrapValue(await p.getStartValue()) } : null;
+    };
+    const animated: string[] = [];
+    const isAnimated = async (p: any) => (p?.isTimeVarying ? Boolean(await p.isTimeVarying()) : false);
+    if (kind === "video") {
+      const fields: Array<[string, RegExp, RegExp]> = [
+        ["scale_pct", /(Motion|Movimento)/i, /^(Scale|Escala)$/i],
+        ["rotation_deg", /(Motion|Movimento)/i, /^(Rotation|Rota[çc][ãa]o)$/i],
+        ["opacity_pct", /(Opacity|Opacidade)/i, /^(Opacity|Opacidade)$/i],
+      ];
+      for (const [key, comp, param] of fields) {
+        const r = await num(comp, param);
+        if (r && Number.isFinite(Number(r.v))) out[key] = Number(r.v);
+        if (r && (await isAnimated(r.p))) animated.push(key);
+      }
+      const pos = await num(/(Motion|Movimento)/i, /^(Position|Posi[çc][ãa]o)$/i);
+      const pt = Array.isArray(pos?.v) ? { x: pos!.v[0], y: pos!.v[1] } : pos?.v;
+      if (pt && Number.isFinite(Number(pt.x)) && Number.isFinite(Number(pt.y))) {
+        out.position_x = Number(pt.x);
+        out.position_y = Number(pt.y);
+      }
+      if (pos && (await isAnimated(pos.p))) animated.push("position");
+    } else {
+      const vol = await num(/(Volume|AUVolume)/i, /^(Level|N[ií]vel|Volume)$/i);
+      if (vol) {
+        if (await isAnimated(vol.p)) {
+          const st = item.getStartTime ? await item.getStartTime() : item.start;
+          const inp = item.getInPoint ? await item.getInPoint() : null;
+          const speed = item.getSpeed ? Number(await item.getSpeed()) || 1 : 1;
+          const kfs = [];
+          for (const t of Array.from((await vol.p.getKeyframeListAsTickTimes()) || []) as any[]) {
+            const level = Number(unwrapValue(await vol.p.getKeyframePtr(t)));
+            const at = Number(st?.seconds ?? 0) + (Number(t.seconds) - Number(inp?.seconds ?? 0)) / speed;
+            if (Number.isFinite(level)) kfs.push({ time_s: Math.round(at * 10000) / 10000, db: Math.round(premiereLevelToDb(level) * 100) / 100 });
+          }
+          out.volume_keyframes = kfs;
+        } else if (Number.isFinite(Number(vol.v))) {
+          out.gain_db = Math.round(premiereLevelToDb(Number(vol.v)) * 100) / 100;
+        }
+      }
+    }
+    const extra: string[] = [];
+    for (const comp of await this.getComponents(item)) {
+      const names = await this.componentNamesOf(comp);
+      if (names.length > 0 && !names.some((n) => FIXED_EFFECTS.test(n.trim()) || /^AE\.ADBE (Motion|Opacity)|AUVolume|TimeRemap/i.test(n))) extra.push(names[0]);
+    }
+    if (extra.length > 0) out.effects = extra;
+    if (animated.length > 0) out.animated = animated;
+    return out;
+  }
+
+  async readTimeline(opts: { effects?: boolean; nests?: boolean } = {}, nested?: { seq: any; depth: number }): Promise<Record<string, any>> {
     const ppro = this.ensurePpro();
     const project = await ppro.Project.getActiveProject();
     if (!project) throw new Error("Nenhum projeto aberto no Premiere Pro.");
-    const seq = await project.getActiveSequence();
+    const seq = nested?.seq ?? (await project.getActiveSequence());
     if (!seq) throw new Error("Nenhuma sequência ativa no Premiere Pro.");
 
     const frameSize = seq.getFrameSize ? await seq.getFrameSize() : null;
@@ -1036,6 +1302,7 @@ export class PremiereBridge {
       try { cCount = Number(await seq.getCaptionTrackCount()) || 0; } catch { cCount = 0; }
     }
 
+    const nests: Record<string, any> = {};
     const clips: Array<Record<string, any>> = [];
     const readTrackKind = async (kind: "video" | "audio", count: number) => {
       for (let tIdx = 0; tIdx < count; tIdx++) {
@@ -1059,6 +1326,7 @@ export class PremiereBridge {
 
           let mediaPath: string | null = null;
           let isNested = false;
+          let nestGuid: string | null = null;
           if (typeof it.getProjectItem === "function") {
             try {
               const pi = await it.getProjectItem();
@@ -1068,6 +1336,13 @@ export class PremiereBridge {
               }
               if (ci && typeof ci.isSequence === "function") {
                 isNested = Boolean(await ci.isSequence());
+              }
+              if (isNested && opts.nests && typeof ci.getSequence === "function" && (nested?.depth ?? 0) < 6) {
+                const inner = await ci.getSequence();
+                if (inner) {
+                  nestGuid = String(inner.guid ?? inner.name ?? "");
+                  if (!nests[nestGuid]) nests[nestGuid] = await this.readTimeline(opts, { seq: inner, depth: (nested?.depth ?? 0) + 1 });
+                }
               }
             } catch {
               /* non-media track item */
@@ -1092,6 +1367,8 @@ export class PremiereBridge {
             reversed,
             is_adjustment_layer: adj,
             is_nested: isNested,
+            ...(nestGuid ? { nest: nestGuid } : {}),
+            ...(opts.effects ? await this.readClipEffects(it, kind) : {}),
           });
         }
       }
@@ -1147,6 +1424,8 @@ export class PremiereBridge {
       caption_tracks: cCount,
       clips,
       markers,
+      effects_read: Boolean(opts.effects),
+      ...(Object.keys(nests).length > 0 ? { nests } : {}),
     };
   }
 
@@ -1257,7 +1536,7 @@ export class PremiereBridge {
    */
   async buildSequence(plan: {
     name?: string;
-    target?: "auto" | "active" | "new" | "clone_clean";
+    target?: "auto" | "active" | "new" | "clone_clean" | "duplicate";
     clear_existing?: boolean;
     clips: Array<{
       kind: "video" | "audio" | "still";
@@ -1277,7 +1556,13 @@ export class PremiereBridge {
       opacity_pct?: number;
       gain_db?: number;
       volume_keyframes?: Array<{ time_s: number; db: number }>;
+      tl_in_f?: number;
+      tl_out_f?: number;
     }>;
+    /** Requested sequence format. Omitted = keep whatever the target sequence has. */
+    format?: { width: number; height: number; fps_num: number; fps_den: number };
+    /** With target "duplicate": switch off the copied video clips (they stay below the new cut). */
+    disable_video?: boolean;
     markers?: Array<{ at_s: number; name: string; comment?: string }>;
   }): Promise<Record<string, any>> {
     const ppro = this.ensurePpro();
@@ -1295,6 +1580,7 @@ export class PremiereBridge {
       !seq ||
       targetMode === "new" ||
       targetMode === "clone_clean" ||
+      targetMode === "duplicate" ||
       (targetMode === "auto" && existingCount > 0);
 
     let freshTarget = false;
@@ -1319,9 +1605,17 @@ export class PremiereBridge {
             try { await project.openSequence(cloned); } catch { /* optional */ }
           }
           seq = cloned;
+          await this.renameSequence(project, seq, seqName);
+          if (targetMode === "duplicate") {
+            freshTarget = true;
+            notes.push(`Sequência duplicada com tudo dentro (${seq.name || seqName})`);
+          }
+        }
+        if (cloned && targetMode !== "duplicate") {
           await this.clearSequenceClips(project, seq);
           const left = await this.countClipsInSequence(seq);
           if (left > 0) throw new Error(`A cópia "${seq.name}" não ficou vazia (${left} clipes restantes). Montagem cancelada; a sequência original não foi alterada.`);
+          await this.clearSequenceMarkers(project, seq);
           freshTarget = true;
           notes.push(`Sequência clonada e limpa herdando formato (${seq.name || seqName})`);
         }
@@ -1347,6 +1641,11 @@ export class PremiereBridge {
     }
 
     if (!seq) throw new Error("Crie ou abra uma sequência no Premiere antes de montar.");
+
+    // Format before any clip goes in: scale and frame grid depend on it
+    const format = await this.applySequenceFormat(project, seq, plan.format, freshTarget || (await this.countClipsInSequence(seq)) === 0);
+    const tpf = format.ticks_per_frame;
+    if (targetMode === "duplicate" && plan.disable_video) await this.disableAllVideo(project, seq);
 
     const editor = await ppro.SequenceEditor.getEditor(seq);
     if (!editor?.createOverwriteItemAction) {
@@ -1374,6 +1673,7 @@ export class PremiereBridge {
     let reusedCount = 0;
     let importedCount = 0;
     const touchedClipItems = new Set<any>();
+    const savedInOut = new Map<string, { clipItem: any; inS: number; outS: number }>();
     const videoMT = ppro.Constants?.MediaType?.VIDEO ?? ppro.Constants?.MediaType?.ANY ?? 0;
     const audioMT = ppro.Constants?.MediaType?.AUDIO ?? ppro.Constants?.MediaType?.ANY ?? 0;
     const anyMT = ppro.Constants?.MediaType?.ANY ?? 0;
@@ -1395,12 +1695,22 @@ export class PremiereBridge {
             ? Math.max(0, Number(c.audio_track_index || c.track_index || 1) - 1)
             : scratchAudioTrack0;
 
-        const wantTlIn = Math.max(0, Number(c.tl_in_s || 0));
-        const wantTlOut = Math.max(wantTlIn, Number(c.tl_out_s || wantTlIn));
+        // Everything on the timeline sits on the REAL sequence's frame grid, never on rounded decimals
+        const gridTicks = (frame: any, seconds: any) =>
+          tpf ? (format.applied && Number.isInteger(frame) ? Number(frame) : Math.round((Number(seconds || 0) * TICKS_PER_SECOND) / tpf)) * tpf : null;
+        const tickAt = async (ticks: number | null, seconds: number) =>
+          ticks != null && typeof ppro.TickTime.createWithTicks === "function"
+            ? await ppro.TickTime.createWithTicks(String(ticks))
+            : await ppro.TickTime.createWithSeconds(seconds);
+        const inTicks = gridTicks(c.tl_in_f, Math.max(0, Number(c.tl_in_s || 0)));
+        const outTicks = gridTicks(c.tl_out_f, Number(c.tl_out_s || 0));
+        const wantTlIn = inTicks != null ? inTicks / TICKS_PER_SECOND : Math.max(0, Number(c.tl_in_s || 0));
+        const wantTlOut = Math.max(wantTlIn, outTicks != null ? outTicks / TICKS_PER_SECOND : Number(c.tl_out_s || wantTlIn));
         const wantSrcIn = Math.max(0, Number(c.src_in_s || 0));
         const wantSrcOut = Math.max(wantSrcIn, Number(c.src_out_s || wantSrcIn));
 
-        const tlInTick = await ppro.TickTime.createWithSeconds(wantTlIn);
+        const tlInTick = await tickAt(inTicks, wantTlIn);
+        const tlOutTick = await tickAt(outTicks, wantTlOut);
         const hasSrcTrim = !isStill && wantSrcOut > wantSrcIn;
         const srcInTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(wantSrcIn) : null;
         const srcOutTick = hasSrcTrim ? await ppro.TickTime.createWithSeconds(wantSrcOut) : null;
@@ -1409,6 +1719,7 @@ export class PremiereBridge {
         // Premiere's createOverwriteItemAction snapshots ProjectItem In/Out before a same-transaction
         // createSetInOutPointsAction commits, causing untrimmed src=0 overwrites and holes.
         if (hasSrcTrim && srcInTick && srcOutTick) {
+          await this.rememberInOut(savedInOut, c.path, clipItem);
           let setViaAction = false;
           if (
             typeof clipItem.createSetInOutPointsAction === "function" ||
@@ -1510,7 +1821,7 @@ export class PremiereBridge {
               const afterInStart = placedItem.getStartTime ? await placedItem.getStartTime() : placedItem.start;
               const deltaS = wantTlIn - Number(afterInStart?.seconds ?? wantTlIn);
               const deltaTick = await ppro.TickTime.createWithSeconds(deltaS);
-              const exactOutTick = await ppro.TickTime.createWithSeconds(wantTlOut);
+              const exactOutTick = tlOutTick;
               this.runTransaction(project, `Cláudio: Reposicionar clipe`, (compound: any) => {
                 if (Math.abs(deltaS) > 0.005) compound.addAction(placedItem.createMoveAction(deltaTick));
               });
@@ -1518,7 +1829,7 @@ export class PremiereBridge {
                 compound.addAction(placedItem.createSetEndAction(exactOutTick));
               });
               needEndTrim = false;
-            } else if (Math.abs(actualEnd - wantTlOut) > 0.04) {
+            } else if (Math.abs(actualEnd - wantTlOut) > 0.001) {
               needEndTrim = true;
             }
           }
@@ -1528,9 +1839,7 @@ export class PremiereBridge {
           let volLevel: number | null = null;
           let volWasTV = false;
           const volKfs: Array<{ tick: any; level: number }> = [];
-          const endTrimTick = needEndTrim && wantTlOut > wantTlIn
-            ? await ppro.TickTime.createWithSeconds(wantTlOut)
-            : null;
+          const endTrimTick = needEndTrim && wantTlOut > wantTlIn ? tlOutTick : null;
 
           if (!isAudio) {
             if (c.scale_pct != null && Math.abs(Number(c.scale_pct) - 100) > 0.05) {
@@ -1558,8 +1867,9 @@ export class PremiereBridge {
             if (Array.isArray(c.volume_keyframes) && c.volume_keyframes.length > 0) {
               volParam = await this.findComponentParam(placedItem, /(Volume|AUVolume)/i, /^(Level|N[ií]vel|Volume)$/i);
               if (volParam) {
+                const toMedia = await this.mediaClock(placedItem);
                 for (const kf of c.volume_keyframes) {
-                  volKfs.push({ tick: await ppro.TickTime.createWithSeconds(Number(kf.time_s)), level: dbToPremiereLevel(Number(kf.db)) });
+                  volKfs.push({ tick: await ppro.TickTime.createWithSeconds(toMedia(Number(kf.time_s))), level: dbToPremiereLevel(Number(kf.db)) });
                 }
               }
             } else if (c.gain_db != null && Math.abs(Number(c.gain_db)) > 0.05) {
@@ -1611,6 +1921,7 @@ export class PremiereBridge {
       } catch {
         /* the build error below matters more */
       }
+      await this.restoreInOut(project, savedInOut);
       throw new Error(`Nenhum clipe foi montado. ${failures.slice(0, 3).join(" | ")}`);
     }
 
@@ -1653,6 +1964,7 @@ export class PremiereBridge {
         failures.push(`Marcadores/limpeza de In/Out: ${err?.message || err}`);
       }
     }
+    await this.restoreInOut(project, savedInOut);
 
     // 5. Post-build V1 gap audit so callers know immediately whether the spine is 100% gapless
     const v1Gaps: Array<{ from_s: number; to_s: number; gap_s: number }> = [];
@@ -1690,6 +2002,7 @@ export class PremiereBridge {
       newly_imported: importedCount,
       markers: markersAdded,
       v1_gaps: v1Gaps,
+      format: { width: format.width, height: format.height, fps: format.fps },
       notes,
       ...(failures.length > 0 ? { failures } : {}),
     };
@@ -1702,7 +2015,7 @@ export class PremiereBridge {
       case "listSequences":
         return this.listSequences();
       case "readTimeline":
-        return this.readTimeline();
+        return this.readTimeline({ effects: Boolean(params?.effects), nests: Boolean(params?.nests) });
       case "buildSequence":
         return this.buildSequence(params as any);
       case "exportXml":

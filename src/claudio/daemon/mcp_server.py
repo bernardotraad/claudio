@@ -16,18 +16,18 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from claudio import config
 from claudio.dsp import autocut, captions as cap_dsp
-from claudio.dsp import cleanup, master_qc, multicam, music, qc, sfx, stereo, takes
+from claudio.dsp import cleanup, master_qc, multicam, music, qc, recap, sfx, stereo, takes
 from claudio.extras import grammar, slowmo
-from claudio.knowledge import bench, clients, learn, recipes
-from claudio.media import clip_search, describe, indexer, people as people_mod, sidecars, visual
+from claudio.knowledge import bench, briefing, clients, learn, recipes
+from claudio.media import clip_search, describe, indexer, job_tools, people as people_mod, sidecars, visual
 from claudio.media.probe import probe_media
 from claudio.media.store import JobStore
 from claudio.motion import captions_render, mogrt, renderer, voiceover
+from claudio.timeline import native
 from claudio.timeline.diff import adopt_timeline, diff_timelines
 from claudio.timeline.fcp7 import flatten_fcp7, read_fcp7, write_fcp7
 from claudio.timeline.ir import Reframe, TimelineIR
-from claudio.timeline.prproj import read_premiere_captions, write_srt
-from claudio.timeline.uxp_bridge import ir_to_uxp_plan, uxp_timeline_to_ir
+from claudio.timeline.prproj import edit_patterns, read_premiere_captions, write_srt
 from claudio.timeline.validate import editorial_warnings
 
 DAEMON_URL = f"http://127.0.0.1:{config.env('PORT', '7788')}"
@@ -36,10 +36,11 @@ INSTRUCTIONS = """Cláudio v2 — editor assistido nativo para Premiere Pro 25.6
 Fluxo:
 1. media_index / media_search / media_inspect → decupe OLHANDO contact sheets e frames reais.
 2. analyze_takes / analyze_broll / analyze_music → escolhas por evidência.
-3. premiere_state(include_clips=True) → lê a timeline ao vivo direto via UXP (sem exportar XML);
+3. ANTES de montar: premiere_build_sequence faz a mini entrevista (4K/1080p, 16:9/9:16, legenda, câmera deitada). Se voltar status='needs_brief', nada foi montado: pergunte ao editor só o que veio em `questions`, numa mensagem curta, e chame de novo com edit['brief'].
+   premiere_state(include_clips=True) → lê a timeline ao vivo direto via UXP (sem exportar XML);
    premiere_build_sequence(edit=..., mode='native', target='auto'|'active'|'new') → monta direto no Premiere reaproveitando os clipes dos bins existentes (ZERO XML, ZERO clipe duplicado);
    premiere_ops → ajustes cirúrgicos atômicos (Ctrl+Z único).
-4. captions / overlays / audio_tools → legendas, overlays RGBA, narração, stereo, limpeza e SFX.
+4. captions / overlays / audio_tools / premiere_qc sem xml_path trabalham na sequência aberta e entregam no Premiere (a original fica intacta; confira not_carried e not_applied na resposta). Legendas, overlays RGBA, narração, stereo, limpeza e SFX.
 5. premiere_qc() sem xml_path já lê a timeline ao vivo; recipe() para etapas em 3 fases.
 Regras: prefira SEMPRE montagem nativa (mode='native') sem importar XML; nunca sobrescreva edição existente sem pedir; nunca aninhe sequências; overlay/mídia nova sempre em trilha nova; material em log não é defeito; nunca renderize vídeo final sem autorização."""
 
@@ -47,16 +48,41 @@ mcp = FastMCP("claudio", instructions=INSTRUCTIONS)
 
 
 def _daemon_rpc(method: str, params: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
-    r = httpx.post(
-        f"{DAEMON_URL}/api/premiere/rpc",
-        headers={"X-Claudio-Token": config.ensure_daemon_token()},
-        json={"method": method, "params": params or {}, "timeout": timeout},
-        timeout=timeout + 5.0,
-    )
+    try:
+        r = httpx.post(
+            f"{DAEMON_URL}/api/premiere/rpc",
+            headers={"X-Claudio-Token": config.ensure_daemon_token()},
+            json={"method": method, "params": params or {}, "timeout": timeout},
+            timeout=timeout + 5.0,
+        )
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(
+            f"O Premiere não respondeu em {timeout:.0f}s e pode ainda estar trabalhando: confira a timeline antes de repetir."
+        ) from exc
     if r.status_code != 200:
         detail = r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text
         raise RuntimeError(f"Premiere UXP indisponível: {detail}")
     return r.json().get("result") or {}
+
+
+def _live_ir(xml_path: str | None, *, effects: bool = False) -> TimelineIR:
+    """The XML when one is given, otherwise the sequence open in Premiere."""
+    return read_fcp7(xml_path) if xml_path else native.read_live(_daemon_rpc, effects=effects)
+
+
+def _root_for(ir: TimelineIR, xml_path: str | None, job_root: str | None) -> str:
+    where = job_root or xml_path or ir.metadata.get("project")
+    if not where:
+        raise ValueError("Passe job_root ou salve o projeto no Premiere: não sei de qual trabalho é esta sequência.")
+    return str(job_root or config.job_of(str(where)))
+
+
+def _live_folder(name: str) -> Path:
+    """Folder for generated media next to the open project."""
+    proj = _daemon_rpc("getState", timeout=10.0).get("project")
+    if not proj:
+        raise ValueError("Salve o projeto no Premiere antes: os arquivos gerados ficam ao lado dele.")
+    return Path(config.local_path(str(proj))).parent / name
 
 
 def _resolve_info(path: str, job_root: str | None = None):
@@ -86,8 +112,9 @@ def media_index(
     wake: bool = True,
     force: bool = False,
     dry_run: bool = False,
+    markdown: str | None = None,
 ) -> dict[str, Any]:
-    """Indexar, decupar via VLM (3060+WoL), gerar sidecars .md ou ingerir cartão. action: 'folder'|'clip'|'describe'|'sidecars'|'status'|'ingest_card'."""
+    """Indexar, decupar via VLM (3060+WoL), gerar sidecars .md ou ingerir cartão. action: 'folder'|'clip'|'describe'|'sidecars'|'status'|'ingest_card'|'digest' (resumo do trabalho)|'overview' (markdown → _VISAO_GERAL.md)."""
     root = job_root or (str(config.job_of(folder or path or ".")) if (folder or path) else ".")
     if action == "ingest_card":
         if not card:
@@ -96,6 +123,12 @@ def media_index(
     store = JobStore(root)
     if action == "status":
         return {"jobs": store.list_jobs(), "clips_indexed": len(store.list_clips(indexed_only=True))}
+    if action == "digest":
+        return job_tools.project_digest(store)
+    if action == "overview":
+        if not markdown:
+            raise ValueError("markdown obrigatório")
+        return {"path": config.nle_path(job_tools.write_overview(store, markdown))}
     if action == "sidecars":
         return sidecars.write_sidecars(store)
     if action == "describe":
@@ -122,7 +155,7 @@ def media_search(
     mapping: dict[str, str] | None = None,
     board: bool = False,
 ) -> Any:
-    """Busca no job. kind: 'all' | 'speech' | 'logs' | 'library' | 'visual' (CLIP EN) | 'similar' | 'people' | 'name_people'."""
+    """Busca no job. kind: 'all' | 'speech' | 'logs' | 'library' | 'visual' (CLIP EN) | 'similar' | 'people' | 'name_people' | 'person' (onde aparece e o que fala; query=nome ou P1/V2) | 'relabel' (troca termos nos logs, mapping={'de': 'para'})."""
     store = JobStore(job_root)
     if kind == "library":
         clips = store.list_clips(indexed_only=False)
@@ -160,6 +193,14 @@ def media_search(
         if not mapping:
             raise ValueError("name_people exige mapping (ex.: {'P1': 'Caio'})")
         return {"named": people_mod.name_people(store, mapping)}
+    if kind == "person":
+        if not query:
+            raise ValueError("person exige query (nome ou id, ex.: 'Caio' ou 'P1')")
+        return job_tools.find_person(store, query)
+    if kind == "relabel":
+        if not mapping:
+            raise ValueError("relabel exige mapping (ex.: {'violonista de vermelho': 'Rayo'})")
+        return job_tools.relabel_logs(store, mapping)
     out: dict[str, Any] = {"query": query}
     if kind in ("all", "speech"):
         out["speech"] = store.search_speech(query, limit=limit)
@@ -185,7 +226,7 @@ def media_inspect(
     subject_y: float | None = None,
     zoom: float = 1.0,
 ) -> Any:
-    """Olhar ou anotar um clipe. view: 'overview' | 'contact_sheet' | 'timeline_strip' | 'frames' | 'reframe_preview' | 'set_rotation' | 'annotate'."""
+    """Olhar ou anotar um clipe. view: 'overview' | 'transcript' (falas e qualidade de imagem entre start e end) | 'contact_sheet' | 'timeline_strip' | 'frames' | 'reframe_preview' | 'set_rotation' | 'annotate'."""
     info, store, cid = _resolve_info(path, job_root)
     words = store.get_words(cid) if store else []
 
@@ -198,6 +239,19 @@ def media_inspect(
             "logs": store.get_logs(cid) if store else [],
             "audio": rec["audio"] if rec else None,
             "picture": rec["picture"] if rec else None,
+        }
+    if view == "transcript":
+        if not store:
+            raise ValueError("transcript exige job_root")
+        a, b = start or 0.0, end if end is not None else info.duration
+        clk = info.clock()
+        ws = [w for w in words if w["e"] > a and w["s"] < b]
+        return {
+            "range": [round(a, 2), round(b, 2)],
+            "lines": [{**x, "tc": clk.tc(clk.frame(x["s"], "floor"))} for x in cap_dsp.group_sentences(ws)],
+            "words": ws if len(ws) <= 400 else None,
+            "logs": [lg for lg in store.get_logs(cid) if lg["e"] > a and lg["s"] < b],
+            "picture": job_tools.range_quality(store, cid, a, b),
         }
     if view == "contact_sheet":
         img, ts = visual.contact_sheet(info, words, start=start, end=end, count=count)
@@ -254,16 +308,21 @@ def media_inspect(
 @mcp.tool()
 def analyze_takes(
     job_root: str,
-    path: str,
+    path: str | None = None,
     action: str = "takes",
     pause_gap: float = 0.7,
     prefer: str = "last",
     at_s: float | None = None,
     music_path: str | None = None,
     window_s: float = 0.4,
+    paths: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Agrupa/ranqueia takes de diálogo (action='takes') ou encaixa corte em pausa/batida (action='snap', at_s)."""
+    """Agrupa/ranqueia takes de diálogo (action='takes'), compara takes pela claquete falada (action='scenes') ou encaixa corte em pausa/batida (action='snap', at_s)."""
     store = JobStore(job_root)
+    if action == "scenes":
+        return job_tools.scenes_report(store, paths, prefer=prefer)
+    if not path:
+        raise ValueError("path obrigatório")
     if action == "snap":
         if at_s is None:
             raise ValueError("at_s obrigatório para action='snap'")
@@ -293,13 +352,25 @@ def analyze_broll(job_root: str, path: str, min_len: float = 1.5) -> dict[str, A
 @mcp.tool()
 def analyze_music(
     action: str,
-    path: str,
+    path: str | None = None,
     duration: float | None = None,
     video_path: str | None = None,
     speech_ranges: list[list[float]] | None = None,
     n: int = 3,
+    job_root: str | None = None,
+    title: str | None = None,
 ) -> dict[str, Any]:
-    """Mapa musical, plano de trilha/ducking e sync de áudio externo. action: 'map'|'windows'|'plan'|'sync_audio'."""
+    """Mapa musical, plano de trilha/ducking e sync de áudio externo. action: 'map'|'windows'|'plan'|'sync_audio'|'brief' (trilha que a sequência aberta pede)|'fetch' (path=link ou arquivo → pasta de trilhas)."""
+    if action == "brief":
+        ir = _live_ir(path)
+        root = job_root or ir.metadata.get("project")
+        return job_tools.soundtrack_brief(ir, JobStore(_root_for(ir, path, job_root)) if root else None)
+    if not path:
+        raise ValueError("path obrigatório")
+    if action == "fetch":
+        if not job_root:
+            raise ValueError("job_root obrigatório para fetch")
+        return job_tools.fetch_music(path, job_root, title)
     if action == "sync_audio":
         if not video_path:
             raise ValueError("video_path obrigatório para sync_audio")
@@ -320,12 +391,14 @@ def analyze_music(
 # ───────────────────────────── 7–11. Premiere & Timeline ─────────────────────────────
 
 @mcp.tool()
-def premiere_state(xml_path: str | None = None, prproj: str | None = None, include_clips: bool = False) -> dict[str, Any]:
-    """Estado ao vivo do Premiere via UXP (projeto, sequência, trilhas, playhead; include_clips=True lê toda a timeline SEM XML) ou XML/.prproj."""
+def premiere_state(xml_path: str | None = None, prproj: str | None = None, include_clips: bool = False, sequence: str | None = None) -> dict[str, Any]:
+    """Estado ao vivo do Premiere via UXP (projeto, sequência, trilhas, playhead; include_clips=True lê toda a timeline SEM XML) ou XML/.prproj (com sequence=nome, mede o estilo de corte daquela sequência)."""
     if xml_path:
         ir = read_fcp7(xml_path)
         return {"source": "xml", "name": ir.name, "fps": ir.fps, "size": f"{ir.width}x{ir.height}", "duration_s": ir.duration_s, "clips": len(ir.clips), "markers": [m.model_dump() for m in ir.markers]}
     if prproj:
+        if sequence:
+            return {"source": "prproj", "sequence": sequence, **edit_patterns(prproj, sequence)}
         from claudio.timeline.prproj import list_sequences
         return {"source": "prproj", "sequences": list_sequences(prproj)}
     try:
@@ -357,7 +430,7 @@ def _default_export_xml_path() -> Path:
 @mcp.tool()
 def premiere_ops(operations: list[dict[str, Any]], label: str = "Cláudio", dry_run: bool = False) -> dict[str, Any]:
     """Operações atômicas no Premiere Pro (Ctrl+Z único) via UXP. Índices 0-based (V1=0, A1=0, C1=0, clip_index=0).
-    Ops: overwrite_clip, insert_clip, move_clip (delta_s|new_start_s), trim_clip (new_start_s/end/in/out), remove_clip (ripple), set_motion (scale_pct, rotation_deg, position_x/y 0..1, opacity_pct), set_clip_volume (audio_track, clip_index|'all', gain_db), set_volume_keyframes, set_track_state (video|audio|caption, muted, locked), set_clip_enabled, list_sequences, set_active_sequence, duplicate_sequence, set_playhead (at_s), add_marker, import_media, open_in_source, import_xml, export_xml (path opcional), add_caption_track, save_project."""
+    Ops: overwrite_clip, insert_clip, move_clip (delta_s|new_start_s), trim_clip (new_start_s/end/in/out), remove_clip (ripple), set_motion (scale_pct, rotation_deg, position_x/y 0..1, opacity_pct), set_clip_volume (audio_track, clip_index|'all', gain_db), set_volume_keyframes (time_s da timeline, db), fill_channel (audio_track, clip_index, live_side 'L'|'R'), set_track_state (video|audio|caption, muted, locked), set_clip_enabled, list_sequences, set_active_sequence, duplicate_sequence, set_playhead (at_s), add_marker, import_media, open_in_source, import_xml, export_xml (path opcional), add_caption_track, save_project."""
     norm_ops: list[dict[str, Any]] = []
     exported_paths: list[str] = []
     for op in operations:
@@ -377,6 +450,36 @@ def premiere_ops(operations: list[dict[str, Any]], label: str = "Cláudio", dry_
     return res
 
 
+def _interview(edit: dict[str, Any], store: JobStore | None, target: str) -> dict[str, Any]:
+    """Brief for this edit; the active sequence answers for format and FPS when the build goes into it."""
+    kind = edit.get("mode") or edit.get("kind")
+    paths = None
+    if kind in ("selects", "recap") or not edit.get("shots"):
+        paths = [config.local_path(p) for p in edit.get("paths") or []]
+        if not paths and store:
+            paths = [c["path"] for c in store.list_clips(indexed_only=True)]
+    if target == "active":
+        st = _daemon_rpc("getState", timeout=10.0)
+        w, _, h = str(st.get("frame_size") or "").partition("x")
+        given = edit.get("brief") or {}
+        if w and h and not any(edit.get(k) or given.get(k) for k in ("resolution", "aspect")):
+            edit = {**edit, "resolution": [int(w), int(h)]}
+        if st.get("fps") and not (edit.get("fps") or given.get("fps")):
+            edit = {**edit, "fps": st["fps"]}
+    client = clients.detect_client_for_path(store.job_root) if store else None
+    return briefing.interview(edit, store=store, client=client, paths=paths, ask_captions=kind != "selects")
+
+
+def _with_storyboard(payload: dict[str, Any], ir: TimelineIR, storyboard: bool) -> Any:
+    if storyboard:
+        try:
+            sb = visual.cut_edge_strip(ir)
+            return [Image(data=visual.to_jpeg(sb, max_side=2400), format="jpeg"), json.dumps(payload, ensure_ascii=False)]
+        except Exception as exc:
+            payload["storyboard_error"] = str(exc)
+    return payload
+
+
 @mcp.tool()
 def premiere_build_sequence(
     edit: dict[str, Any],
@@ -387,47 +490,64 @@ def premiere_build_sequence(
     import_to_premiere: bool = False,
     storyboard: bool = False,
 ) -> Any:
-    """Monta sequência validada pelo TimelineIR direto no Premiere via UXP (mode='native', SEM XML e SEM duplicar clipes; target='auto'|'active'|'new'|'clone_clean') ou exporta FCP7 XML (mode='xml' / offline)."""
+    """Monta sequência validada pelo TimelineIR direto no Premiere via UXP (mode='native', SEM XML e SEM duplicar clipes; target='auto'|'active'|'new'|'clone_clean') ou exporta FCP7 XML (mode='xml' / offline).
+    Mini entrevista: se faltar formato, resolução, legenda ou rotação de câmera, volta status='needs_brief' com perguntas e NÃO monta. Responda em edit['brief']; edit['accept_suggested']=true só se o editor mandar.
+    edit['mode']: 'preflight' (só analisa e pergunta) | 'selects' | 'recap' (aftermovie: music.path, duration, pace)."""
     store = JobStore(job_root) if job_root else None
-    if edit.get("mode") == "selects" or edit.get("kind") == "selects":
-        if not store:
-            raise ValueError("job_root obrigatório para montar selects")
+    kind = edit.get("mode") or edit.get("kind")
+    if kind in ("selects", "recap") and not store:
+        raise ValueError(f"job_root obrigatório para montar {kind}")
+    brief = _interview(edit, store, target)
+    if brief["questions"]:
+        return briefing.pending_payload(brief)
+    answers = {k: v for k, v in brief["answers"].items() if v not in (None, {})}
+    if kind == "preflight":
+        return {"status": "ready", "built": False, "brief": answers, "material": brief["material"], "notes": brief["notes"]}
+
+    extra: dict[str, Any] = {"brief": answers, "brief_notes": brief["notes"]}
+    if kind == "selects":
+        assert store is not None
         ir, warns = takes.make_selects_ir(
             store,
             name=str(edit.get("name") or "Cláudio — Selects"),
-            aspect=str(edit.get("aspect") or "9:16"),
-            fps=edit.get("fps"),
+            aspect=answers["aspect"],
+            fps=answers.get("fps"),
             min_broll_len=float(edit.get("min_broll_len", 1.5)),
             include_speech=bool(edit.get("include_speech", True)),
             include_broll=bool(edit.get("include_broll", True)),
             paths=edit.get("paths"),
+            adjust=lambda spec: briefing.apply(spec, brief),
         )
     else:
-        ir, warns = takes.fit_edit_to_ir(edit, store=store)
+        spec = briefing.apply(edit, brief)
+        if kind == "recap":
+            assert store is not None
+            spec, extra["recap"] = recap.recap_edit(store, spec)
+            spec = briefing.apply(spec, brief)
+        ir, warns = takes.fit_edit_to_ir(spec, store=store)
+    if store and edit.get("name"):
+        briefing.save(store, str(edit["name"]), answers)
+    if answers.get("captions"):
+        extra["next"] = "O editor pediu legenda: com a sequência aberta, use captions(action='srt' ou 'overlay')."
     ew = [w.model_dump() for w in editorial_warnings(ir)]
 
-    use_native = (mode or "native").lower() == "native"
-    if use_native:
+    native_error = None
+    if (mode or "native").lower() == "native":
         try:
-            plan = ir_to_uxp_plan(ir, target=target)
-            built = _daemon_rpc("buildSequence", plan, timeout=180.0)
-            if store:
-                store.save_timeline_version(ir.name, ir.model_dump_json(), source="uxp_native")
-            payload: dict[str, Any] = {
-                **built,
-                "duration_s": round(ir.duration_s, 2),
-                "fps": ir.fps,
-                "size": f"{ir.width}x{ir.height}",
-                "fit_warnings": warns,
-                "editorial_warnings": ew,
-            }
-            if storyboard:
-                sb = visual.cut_edge_strip(ir)
-                return [Image(data=visual.to_jpeg(sb, max_side=2400), format="jpeg"), json.dumps(payload, ensure_ascii=False)]
-            return payload
+            built = native.build(_daemon_rpc, ir, target=target)
         except Exception as exc:
             if not out_xml:
                 raise RuntimeError(f"Falha na montagem nativa UXP (passe out_xml + mode='xml' para fallback offline): {exc}") from exc
+            native_error = str(exc)
+        else:
+            # From here the sequence exists: nothing below may look like a failed build
+            payload: dict[str, Any] = {**built, **extra, "fit_warnings": warns, "editorial_warnings": ew}
+            if store:
+                try:
+                    payload["version"] = store.save_timeline_version(ir.name, ir.model_dump_json(), source="uxp_native")
+                except Exception as exc:
+                    payload["version_error"] = f"montou, mas não salvei a versão: {exc}"
+            return _with_storyboard(payload, ir, storyboard)
 
     if not out_xml:
         raise ValueError("out_xml obrigatório quando mode='xml'")
@@ -435,29 +555,29 @@ def premiere_build_sequence(
     if store:
         store.save_timeline_version(ir.name, ir.model_dump_json(), xml_path=exp["path"])
     imported = None
-    if import_to_premiere:
+    if import_to_premiere and not native_error:
         try:
             imported = _daemon_rpc("importXml", {"path": exp["nle_path"]})
         except Exception as e:
             imported = {"error": str(e)}
     payload = {
         **exp,
+        **extra,
         "mode": "xml",
         "fit_warnings": warns,
         "editorial_warnings": ew,
         "imported": imported,
         "artifact": {"kind": "sequence_xml", "label": ir.name, "path": exp["nle_path"]},
     }
-    if storyboard:
-        sb = visual.cut_edge_strip(ir)
-        return [Image(data=visual.to_jpeg(sb, max_side=2400), format="jpeg"), json.dumps(payload, ensure_ascii=False)]
-    return payload
+    if native_error:
+        payload["native_error"] = f"{native_error} — gravei o XML mas não importei: confira antes se a sequência já não apareceu no Premiere."
+    return _with_storyboard(payload, ir, storyboard)
 
 
 @mcp.tool()
 def premiere_sync_multicam(
-    cameras: dict[str, Any],
-    out_xml: str,
+    cameras: dict[str, Any] | None = None,
+    out_xml: str | None = None,
     action: str = "sync",
     xml_path: str | None = None,
     mics: dict[str, str] | None = None,
@@ -468,11 +588,25 @@ def premiere_sync_multicam(
     min_hold: float = 2.0,
     max_hold: float = 12.0,
     margin_db: float = 6.0,
-) -> dict[str, Any]:
-    """Multicam: action='sync' (PluralEyes croma+ataques+drift) ou 'autocut' (corte automático por microfone ativo)."""
+    start: float = 0.0,
+    end: float | None = None,
+    count: int = 6,
+) -> Any:
+    """Multicam direto no Premiere, sem XML (out_xml/xml_path só para trabalhar em arquivo).
+    action: 'sync' (→ sequência nova) | 'autocut' (por microfone ativo, em duplicata da sequência aberta; cameras={trilha: [pessoas]}, mics={pessoa: trilha}) | 'monitor' (todos os ângulos no mesmo instante entre start e end)."""
+    if action == "monitor":
+        ir = _live_ir(xml_path)
+        img, ts = visual.multicam_monitor(ir, start, end if end is not None else start + 30.0, count)
+        return [Image(data=visual.to_jpeg(img, max_side=2400), format="jpeg"), json.dumps({"times": ts})]
+    if not cameras:
+        raise ValueError("cameras obrigatório")
     if action == "autocut":
-        if not xml_path or not mics:
-            raise ValueError("autocut exige xml_path e mics")
+        if not mics:
+            raise ValueError("autocut exige mics")
+        if not xml_path:
+            return native.auto_cut(_daemon_rpc, cameras, mics, min_hold=min_hold, max_hold=max_hold, margin_db=margin_db)
+        if not out_xml:
+            raise ValueError("com xml_path, passe também out_xml")
         ir = read_fcp7(xml_path)
         new_ir, rep = autocut.apply_autocut(ir, cameras, mics, min_hold=min_hold, max_hold=max_hold, margin_db=margin_db)
         exp = write_fcp7(new_ir, out_xml)
@@ -480,6 +614,8 @@ def premiere_sync_multicam(
     ir, rep = multicam.sync_cameras_to_ir(
         cameras, external_audio=external_audio, proxies=proxies, labels=labels, correct_drift=correct_drift
     )
+    if not out_xml:
+        return {**rep, **native.build(_daemon_rpc, ir, target="new")}
     exp = write_fcp7(ir, out_xml)
     return {
         **rep,
@@ -499,7 +635,7 @@ def premiere_qc(
     version: int | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """QC de timeline/master, ritmo visual, desaninhamento, RIFE e comparação. action: 'qc' | 'master' | 'pace' | 'flatten' | 'compare' | 'adopt' | 'slowmo'."""
+    """QC de timeline/master, ritmo visual, desaninhamento, RIFE e comparação. Sem xml_path usa a sequência aberta e entrega em sequência nova. action: 'qc' | 'master' | 'pace' | 'flatten' | 'compare' | 'adopt' | 'slowmo'."""
     if action == "master":
         target = media_path or xml_path
         if not target:
@@ -517,31 +653,28 @@ def premiere_qc(
         return pace
     if not xml_path:
         if action == "qc":
-            # Read live timeline natively via UXP (zero XML export!), falling back to XML only if needed
-            try:
-                tl = _daemon_rpc("readTimeline")
-                ir = uxp_timeline_to_ir(tl)
-                res = qc.qc_timeline(ir, platform=platform)
-                res["editorial_warnings"] = [w.model_dump() for w in editorial_warnings(ir)]
-                res["source"] = "uxp_live"
-                return res
-            except Exception:
-                out_p = _default_export_xml_path()
-                _daemon_rpc("exportXml", {"path": config.nle_path(out_p)})
-                xml_path = str(out_p)
-        else:
-            raise ValueError("xml_path obrigatório")
-    if action == "flatten":
+            ir = native.read_live(_daemon_rpc)
+            res = qc.qc_timeline(ir, platform=platform)
+            res["editorial_warnings"] = [w.model_dump() for w in editorial_warnings(ir)]
+            res["source"] = "uxp_live"
+            return res
+        if action == "flatten":
+            return native.flatten(_daemon_rpc)
+        if action == "slowmo":
+            return native.slow_motion(_daemon_rpc, _live_folder("claudio_slowmo"), dry_run=dry_run)
+        if action not in ("compare", "adopt"):
+            raise ValueError(f"action inválida: {action}")
+    if action == "flatten" and xml_path:
         out = out_xml or str(Path(config.local_path(xml_path)).with_stem(Path(xml_path).stem + " (sem aninhadas)"))
         res = flatten_fcp7(xml_path, out)
         return {**res, "artifact": {"kind": "sequence_xml", "label": res["sequence"], "path": res["nle_path"]}}
-    ir = read_fcp7(xml_path)
+    ir = _live_ir(xml_path, effects=True)
     if action == "qc":
         res = qc.qc_timeline(ir, platform=platform)
         res["editorial_warnings"] = [w.model_dump() for w in editorial_warnings(ir)]
         res["xml_path"] = config.nle_path(xml_path)
         return res
-    if action == "slowmo":
+    if action == "slowmo" and xml_path:
         out = out_xml or str(Path(config.local_path(xml_path)).with_stem(Path(xml_path).stem + " (câmera lenta)"))
         new_ir, rep = slowmo.apply_slowmo(ir, Path(out).parent / "claudio_slowmo", dry_run=dry_run)
         if dry_run or not rep.get("slowed"):
@@ -549,9 +682,7 @@ def premiere_qc(
         exp = write_fcp7(new_ir, out)
         return {**rep, "xml": exp, "artifact": {"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]}}
     if action in ("compare", "adopt"):
-        if not job_root:
-            raise ValueError("job_root obrigatório para compare/adopt")
-        store = JobStore(job_root)
+        store = JobStore(_root_for(ir, xml_path, job_root))
         prev = store.get_timeline_version(version)
         if not prev:
             raise FileNotFoundError("Nenhuma versão entregue salva no JobStore")
@@ -559,6 +690,9 @@ def premiere_qc(
         if action == "compare":
             return {"compared_with_version": prev["version"], **diff_timelines(delivered, ir)}
         adopted = adopt_timeline(delivered, ir)
+        if not xml_path:
+            # Position was read live: the editor's framing replaces the reframe we had calculated
+            adopted = adopted.model_copy(update={"clips": [c.model_copy(update={"reframe": None}) for c in adopted.clips]})
         v = store.save_timeline_version(adopted.name, adopted.model_dump_json(), source="nle_adopted", xml_path=xml_path)
         return {"adopted_version": v, "name": adopted.name, "clips": len(adopted.clips)}
     raise ValueError(f"action inválida: {action}")
@@ -582,12 +716,17 @@ def captions(
     fix: dict[str, str] | None = None,
     keep: list[str] | None = None,
 ) -> Any:
-    """Legendas completas. action: 'srt' | 'overlay' | 'mogrt' | 'read_c1' | 'proofread' | 'preview'."""
+    """Legendas da sequência aberta no Premiere (ou de xml_path). action: 'srt' | 'overlay' | 'mogrt' | 'read_c1' | 'proofread' | 'preview'."""
     if action == "preview":
         sample_txt = "Você sabe quanto já gastou?"
         bg = None
-        if xml_path:
-            ir_p = read_fcp7(xml_path)
+        try:
+            ir_p = _live_ir(xml_path)
+        except Exception:
+            if xml_path:
+                raise
+            ir_p = None  # Premiere closed: the preview works on a plain background
+        if ir_p:
             v0 = next((c for c in ir_p.video_clips() if c.enabled and c.path and os.path.isfile(config.local_path(c.path))), None)
             if v0:
                 try:
@@ -603,23 +742,25 @@ def captions(
         dest = out_path or str(config.profile_folder("legendas", config.job_of(prproj)) / f"{sequence}_revisada.srt")
         p = write_srt(cues, dest)
         return {"cues": len(cues), "srt": config.nle_path(p), "sample": cues[:4], "artifact": {"kind": "srt", "label": p.name, "path": config.nle_path(p)}}
-    if not xml_path:
-        raise ValueError("xml_path obrigatório")
-    ir = read_fcp7(xml_path)
-    root = job_root or str(config.job_of(xml_path))
+    ir = _live_ir(xml_path)
+    root = _root_for(ir, xml_path, job_root)
     store = JobStore(root)
 
     if action == "proofread":
         words = captions_render.timeline_words(ir, store)
         sents = cap_dsp.group_sentences(words)
-        return grammar.suggest(sents, keep=keep or [])
+        rev = grammar.suggest(sents, keep=keep or [])
+        return {**rev, "sentences": [x for x in sents if x["id"] in rev["fixes"] or x["id"] in rev["refused"]]}
 
     if action == "srt":
         dest = out_path or str(config.profile_folder("legendas", root) / f"{ir.name}.srt")
         res = captions_render.make_srt_from_ir(ir, store, dest, style=style, fix=fix)
         return {**res, "artifact": {"kind": "srt", "label": Path(dest).name, "path": res["srt"]}}
 
-    cues = captions_render.parse_srt(srt_path) if srt_path else cap_dsp.build_cues(captions_render.timeline_words(ir, store), fps=ir.fps, duration=ir.duration_s)
+    if srt_path:
+        cues = captions_render.parse_srt(srt_path)
+    else:
+        cues = captions_render.timeline_cues(ir, captions_render.timeline_words(ir, store), style=style)
     if action == "overlay":
         out_dir = out_path or str(config.profile_folder("legendas", root))
         res = captions_render.render_caption_overlay(ir, out_dir, cues=cues, style=style, accent=accent, position=position, codec=codec)
@@ -691,12 +832,23 @@ def overlays(
     fps: str | None = None,
     duration: float = 4.0,
     codec: str = "png",
+    places: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Motor próprio de overlays RGBA (herda FPS/formato da sequência ativa no Premiere). action: 'craft_rules' | 'render_html' | 'lower_third' | 'end_card' | 'kinetic'."""
+    """Motor próprio de overlays RGBA (herda FPS/formato da sequência ativa no Premiere). action: 'craft_rules' | 'render_html' | 'lower_third' | 'end_card' | 'kinetic'. Vários lower thirds de uma vez: places=[{title, subtitle, at_s, duration}]."""
     if action == "craft_rules":
         return {"craft_md": renderer.craft_reference()}
     if not out_folder:
         raise ValueError("out_folder obrigatório")
+    if places:
+        if action != "lower_third":
+            raise ValueError("places só vale para action='lower_third'")
+        made = []
+        for i, p in enumerate(places, 1):
+            one = overlays("lower_third", out_folder, f"{name}_{i:02d}", title=str(p.get("title") or ""), subtitle=str(p.get("subtitle") or ""),
+                           preset=str(p.get("preset") or preset), accent=accent, aspect=aspect, fps=fps,
+                           duration=float(p.get("duration") or duration), codec=codec)
+            made.append({**one, "at_s": p.get("at_s")})
+        return {"overlays": made, "count": len(made)}
     # Always ask: even with explicit fps/aspect the sequence size decides 1080p vs 4K
     live_fps, live_ar, live_size = _live_premiere_format()
     eff_fps = fps or live_fps or "24000/1001"
@@ -757,7 +909,7 @@ def audio_tools(
     line: int | None = None,
     fps: str = "24000/1001",
 ) -> dict[str, Any]:
-    """Ferramentas de áudio e locução. action: 'stereo_fix' | 'clean_speech' | 'add_sfx' | 'mono_check' | 'narration' | 'fix_line' | 'clean_narration_gaps' | 'retime_plan'."""
+    """Ferramentas de áudio e locução. stereo_fix, clean_speech e add_sfx trabalham na sequência aberta (xml_path só para arquivo). action: 'stereo_fix' | 'clean_speech' | 'add_sfx' | 'mono_check' | 'narration' | 'fix_line' | 'clean_narration_gaps' | 'retime_plan'."""
     if action == "mono_check":
         target = audio_path or xml_path
         if not target:
@@ -782,8 +934,15 @@ def audio_tools(
         nw = json.loads(Path(config.local_path(new_words_json)).read_text(encoding="utf-8"))
         return voiceover.retime_plan(ow, nw, clips, fps=fps)
 
+    if action not in ("stereo_fix", "clean_speech", "add_sfx"):
+        raise ValueError(f"action inválida: {action}")
     if not xml_path:
-        raise ValueError("xml_path obrigatório")
+        if action == "stereo_fix":
+            return native.stereo_fix(_daemon_rpc, normalize=normalize)
+        store = JobStore(job_root or native.job_root(_daemon_rpc))
+        if action == "add_sfx":
+            return native.add_sfx(_daemon_rpc, store, _live_folder("claudio_sfx"))
+        return native.clean_speech(_daemon_rpc, store, pace=pace, zoom=zoom, screen=screen)
     ir = read_fcp7(xml_path)
     if action == "stereo_fix":
         new_ir, rep = stereo.apply_stereo_fix(ir, normalize=normalize)
@@ -792,19 +951,7 @@ def audio_tools(
         return {**rep, "xml": exp, "artifact": {"kind": "sequence_xml", "label": new_ir.name, "path": exp["nle_path"]}}
     if action == "clean_speech":
         store = JobStore(job_root or str(config.job_of(xml_path)))
-        F = ir.fps_float
-        spans = []
-        for c in sorted((x for x in ir.audio_clips() if x.track_index == 1 and x.enabled), key=lambda x: x.tl_in_f):
-            rec = store.get_clip_by_path(c.path)
-            if not rec:
-                continue
-            tl_s = c.tl_in_f / F
-            ws = [
-                {"w": w["w"], "s": tl_s + (w["s"] - c.src_in_s), "e": tl_s + (w["e"] - c.src_in_s)}
-                for w in store.get_words(rec["clip_id"], start=c.src_in_s, end=c.src_out_s)
-            ]
-            if ws:
-                spans.append({"a": tl_s, "b": c.tl_out_f / F, "words": ws, "path": c.path, "off": c.src_in_s - tl_s})
+        spans = cleanup.speech_spans(ir, store)
         new_ir, rep = cleanup.apply_clean_speech(ir, spans, pace=pace, zoom=zoom, screen=screen)
         dest = out_path or str(Path(config.local_path(xml_path)).with_stem(Path(xml_path).stem + " (limpo)"))
         exp = write_fcp7(new_ir, dest)

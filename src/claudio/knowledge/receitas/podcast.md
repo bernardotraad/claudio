@@ -18,7 +18,7 @@ ferramentas: ["media_index", "premiere_sync_multicam", "media_search", "audio_to
 ## Etapas
 
 1. `media_index` em tudo (câmeras e gravadores) e `premiere_sync_multicam(action='sync', correct_drift=True)`.
-2. `premiere_sync_multicam(action='autocut', xml_path=..., cameras={trilha: [pessoas]}, mics={pessoa: trilha})`: troca de câmera por microfone ativo, plano aberto em falas cruzadas e pausas longas, câmeras originais desativadas logo abaixo para trocar em 1 clique.
+2. `premiere_sync_multicam(action='autocut', cameras={trilha: [pessoas]}, mics={pessoa: trilha})`: troca de câmera por microfone ativo, plano aberto em falas cruzadas e pausas longas, câmeras originais desativadas logo abaixo, numa duplicata da sequência aberta, para trocar em 1 clique.
 3. Após revisão do corte de câmera: `audio_tools(action='clean_speech', pace=...)`. Notas faladas para o editor ("editor, …", "vou de novo") saem com marcador.
 4. Legendas: `.srt` separado (`captions(action='srt')`) para YouTube.
 5. `premiere_qc(action='qc', platform='youtube')`: conferir loudness, picos e níveis de fala entre participantes.
