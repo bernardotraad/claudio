@@ -202,6 +202,8 @@ if (Test-Path "$REPO_DIR\.git") {
   uv --directory $REPO_DIR run playwright install --only-shell chromium
   ```
 
+> Repita o `playwright install` **a cada atualização**: cada versão do Playwright exige o seu próprio navegador. Confirme com `claudio doctor` (`overlay_browser.ready: true` e `browser: "playwright"`). Se o passo for pulado, o Cláudio baixa o navegador no primeiro overlay e, sem internet, usa Chrome/Edge.
+
 > Se o usuário pedir instalação mínima (sem STT/CLIP/overlays locais), troque `--extra all` por apenas `uv --directory ... sync --extra dev`.
 
 ### 3.4 Compilar e empacotar o plugin UXP (`claudio-v2.ccx`)

@@ -92,7 +92,7 @@ cd ~/claudio
 # Instalação completa (transcrição local mlx-whisper + busca visual CLIP + overlays Playwright)
 uv sync --extra all --extra dev
 
-# Opcional: instala o navegador leve para render de overlays e legendas RGBA
+# Navegador leve dos overlays e legendas RGBA (se pular, ele é baixado no primeiro overlay)
 uv run playwright install --only-shell chromium
 ```
 
@@ -107,9 +107,11 @@ uv sync --extra all --extra cuda --extra dev
 # Sem GPU NVIDIA (somente CPU):
 # uv sync --extra all --extra dev
 
-# Opcional: navegador leve para render de overlays RGBA
+# Navegador leve dos overlays (se pular, ele é baixado no primeiro overlay)
 uv run playwright install --only-shell chromium
 ```
+
+> **Atualizando depois?** Rode de novo o mesmo `uv sync` e o `playwright install` acima: cada versão do Playwright usa o seu próprio navegador. Se esquecer, o Cláudio baixa o certo no primeiro overlay; sem internet, usa o Chrome ou o Edge instalado. `uv run claudio doctor` mostra a situação em `overlay_browser`.
 
 > **Instalação enxuta (opcional):** se você só quer o núcleo + Premiere sem transcrição/visão/overlays locais, basta `uv sync`.
 

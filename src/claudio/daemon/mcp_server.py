@@ -635,6 +635,20 @@ def captions(
     raise ValueError(f"action inválida: {action}")
 
 
+def _overlay_scale(w: int, h: int) -> int:
+    """Overlays are designed on a ~1080p canvas and rendered at 2x for UHD/4K sequences."""
+    return 2 if max(w, h) >= 3000 and w % 2 == 0 and h % 2 == 0 else 1
+
+
+def _overlay_aspect(w: int, h: int) -> str:
+    """Named aspect when it matches exactly, otherwise the sequence's own canvas ('2048x1080' for DCI 4K)."""
+    for name, (aw, ah) in renderer.SIZES.items():
+        if abs(w / h - aw / ah) < 0.005:
+            return name
+    k = _overlay_scale(w, h)
+    return f"{w // k}x{h // k}"
+
+
 def _live_premiere_format() -> tuple[str | None, str | None, tuple[int, int] | None]:
     """Query active Premiere sequence for real (fps, aspect, (w, h)) so overlays don't silently default to 24fps/9x16."""
     try:
@@ -656,15 +670,7 @@ def _live_premiere_format() -> tuple[str | None, str | None, tuple[int, int] | N
             w, h = (int(x) for x in fs.lower().split("x", 1))
             if w > 0 and h > 0:
                 size_t = (w, h)
-                ratio = w / h
-                if abs(ratio - 16 / 9) < 0.08:
-                    ar = "16x9"
-                elif abs(ratio - 9 / 16) < 0.08:
-                    ar = "9x16"
-                elif abs(ratio - 1.0) < 0.05:
-                    ar = "1x1"
-                elif abs(ratio - 4 / 5) < 0.05:
-                    ar = "4x5"
+                ar = _overlay_aspect(w, h)
         except ValueError:
             pass
     return fps_s, ar, size_t
@@ -691,7 +697,8 @@ def overlays(
         return {"craft_md": renderer.craft_reference()}
     if not out_folder:
         raise ValueError("out_folder obrigatório")
-    live_fps, live_ar, live_size = _live_premiere_format() if (fps is None or aspect is None) else (None, None, None)
+    # Always ask: even with explicit fps/aspect the sequence size decides 1080p vs 4K
+    live_fps, live_ar, live_size = _live_premiere_format()
     eff_fps = fps or live_fps or "24000/1001"
     eff_ar = aspect or live_ar or "9x16"
     if action == "lower_third":
@@ -723,7 +730,8 @@ def overlays(
         js = code
     else:
         raise ValueError(f"action inválida: {action}")
-    eff_scale = 2 if (live_size and max(live_size) >= 3000) else 1
+    # An explicit full-size canvas ('3840x2160') is already 4K: don't double it
+    eff_scale = _overlay_scale(*live_size) if live_size and max(renderer.parse_aspect(eff_ar)) < 3000 else 1
     res = renderer.render_overlay(
         js, name, out_folder, ar=eff_ar, fps=eff_fps, duration=duration, codec=codec, scale=eff_scale,
     )

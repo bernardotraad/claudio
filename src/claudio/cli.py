@@ -9,6 +9,7 @@ import sys
 from claudio import __version__, config, install
 from claudio.extras import gpu_workers, ollama_wol
 from claudio.knowledge import bench, recipes
+from claudio.motion import browser
 
 
 def cmd_doctor() -> int:
@@ -25,6 +26,7 @@ def cmd_doctor() -> int:
         "clients_dir": str(config.clients_dir()),
         "recipes_count": len(recipes.listing()),
         "ollama_configured": ollama_wol.ollama_url(),
+        "overlay_browser": browser.status(),
         "gpu_extras": gpu_workers.status(),
     }
     print(json.dumps(checks, indent=2, ensure_ascii=False))

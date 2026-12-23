@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from claudio import config
+from claudio.motion import browser as browser_setup
 
 RUNTIME_DIR = Path(__file__).parent / "runtime"
 SIZES = {"16x9": (1920, 1080), "9x16": (1080, 1920), "1x1": (1080, 1080), "4x5": (1080, 1350)}
@@ -116,6 +117,7 @@ def render_frames_playwright(
     scale: int = 1,
     progress: Callable[[float], None] = lambda *_: None,
 ) -> int:
+    launch = browser_setup.launch_options()
     from playwright.sync_api import sync_playwright  # type: ignore
 
     W, H = parse_aspect(ar)
@@ -128,7 +130,7 @@ def render_frames_playwright(
 
     def work(idxs: list[int]) -> None:
         with sync_playwright() as p:
-            browser = p.chromium.launch(args=["--allow-file-access-from-files"])
+            browser = p.chromium.launch(**launch)
             page = browser.new_page(viewport={"width": W, "height": H}, device_scale_factor=scale)
             errs: list[str] = []
             page.on("pageerror", lambda e: errs.append(str(e)))

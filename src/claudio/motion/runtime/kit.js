@@ -11,7 +11,7 @@
   if (SIZES[AR]) { [W, H] = SIZES[AR]; }
   else if (/^\d+x\d+$/.test(AR)) { [W, H] = AR.split("x").map(Number); }
 
-  const [st, sr, sb_, sl] = SAFE[AR] || SAFE["9x16"];
+  const [st, sr, sb_, sl] = SAFE[AR] || SAFE[W > H * 1.05 ? "16x9" : H > W * 1.4 ? "9x16" : H > W * 1.05 ? "4x5" : "1x1"];
   const SB = { x: sl, y: st, w: W - sl - sr, h: H - st - sb_, cx: sl + (W - sl - sr) / 2, cy: st + (H - st - sb_) / 2 };
   const tall = H / W > 1.2;
   const capH = tall ? 200 : 150;

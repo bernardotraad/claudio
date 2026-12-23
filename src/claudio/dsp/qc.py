@@ -93,7 +93,8 @@ def qc_timeline(ir: TimelineIR, platform: str | None = None, check_audio_files: 
     v1 = sorted((c for c in vids if c.track_index == 1 and c.enabled), key=lambda c: c.tl_in_f)
     if v1 and v1[0].tl_in_f > 0:
         add("aviso", 0.0, "preto no começo (V1 vazia)", f"{v1[0].tl_in_f / F:.2f}s")
-    covered = sorted((c.tl_in_f, c.tl_out_f) for c in vids if c.enabled)
+    # an adjustment layer has no picture of its own, so it never hides a hole
+    covered = sorted((c.tl_in_f, c.tl_out_f) for c in vids if c.enabled and not c.meta.get("adjustment_layer"))
     end = 0
     for s, e in covered:
         if s > end and end > 0:
@@ -120,15 +121,29 @@ def qc_timeline(ir: TimelineIR, platform: str | None = None, check_audio_files: 
 
     # Duplicate takes & uncovered jump cuts
     en_v = [c for c in vids if c.enabled and c.path and c.kind == "video"]
-    for k, a in enumerate(en_v):
-        for b in en_v[k + 1 :]:
-            if a.path == b.path:
-                ov = min(a.src_out_s, b.src_out_s) - max(a.src_in_s, b.src_in_s)
-                if ov > 0.5 * min(a.src_out_s - a.src_in_s, b.src_out_s - b.src_in_s):
-                    add("aviso", b.tl_in_f / F, "mesmo trecho usado duas vezes", f"{a.name} em {a.tl_in_f / F:.1f}s e {b.tl_in_f / F:.1f}s")
+    # Group repeats: a grain/texture loop is ONE finding, not one per pair of copies
+    groups: list[list] = []
+    for c in sorted(en_v, key=lambda x: x.tl_in_f):
+        for g in groups:
+            a = g[0]
+            ov = min(a.src_out_s, c.src_out_s) - max(a.src_in_s, c.src_in_s)
+            if a.path == c.path and ov > 0.5 * min(a.src_out_s - a.src_in_s, c.src_out_s - c.src_in_s):
+                g.append(c)
+                break
+        else:
+            groups.append([c])
+    for g in groups:
+        if len(g) < 2:
+            continue
+        at = [f"{c.tl_in_f / F:.1f}s" for c in g]
+        if len(g) == 2:
+            add("aviso", g[1].tl_in_f / F, "mesmo trecho usado duas vezes", f"{g[0].name} em {at[0]} e {at[1]}")
+        else:
+            more = f" e mais {len(at) - 5}" if len(at) > 5 else ""
+            add("aviso", g[1].tl_in_f / F, f"mesmo trecho usado {len(g)} vezes", f"{g[0].name} em {', '.join(at[:5])}{more}")
 
     for a, b in zip(v1, v1[1:]):
-        if a.path == b.path and b.tl_in_f == a.tl_out_f and 0 < (b.src_in_s - a.src_out_s) < 1.0:
+        if a.path and a.path == b.path and b.tl_in_f == a.tl_out_f and 0 < (b.src_in_s - a.src_out_s) < 1.0:
             covered_broll = any(c.track_index >= 2 and c.enabled and c.tl_in_f <= b.tl_in_f < c.tl_out_f for c in vids)
             if not covered_broll:
                 add("aviso", b.tl_in_f / F, "jump cut descoberto", f"{a.name}: pula {b.src_in_s - a.src_out_s:.2f}s")

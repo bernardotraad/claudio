@@ -1,7 +1,9 @@
 """claudio.timeline.uxp_bridge — bidirectional TimelineIR <-> native Premiere Pro UXP DOM bridge (zero XML)."""
 from __future__ import annotations
 
+import re
 from fractions import Fraction
+from pathlib import PurePosixPath
 from typing import Any
 
 from claudio import config
@@ -181,6 +183,17 @@ def uxp_timeline_to_ir(data: dict[str, Any]) -> TimelineIR:
     for idx, c in enumerate(raw_clips):
         kind = "audio" if c.get("kind") == "audio" else "video"
         raw_path = str(c.get("path") or "")
+        clip_meta: dict[str, Any] = {}
+        is_adj = bool(c.get("is_adjustment_layer"))
+        if is_adj:
+            clip_meta["adjustment_layer"] = True
+        if c.get("is_nested"):
+            clip_meta["nested"] = True
+        # Synthetic items (adjustment layers, titles, nests) report an internal id such as "1112293707", not a file
+        if is_adj or not re.search(r"[\\/]", raw_path):
+            raw_path = ""
+        if kind == "video" and (is_adj or PurePosixPath(raw_path.lower()).suffix in config.STILL_EXT):
+            kind = "still"
         local_p = config.local_path(raw_path) if raw_path else ""
         tl_in_f = max(0, int(round(float(c.get("tl_in_s") or 0.0) * F)))
         tl_out_f = max(tl_in_f + 1, int(round(float(c.get("tl_out_s") or 0.0) * F)))
@@ -202,6 +215,7 @@ def uxp_timeline_to_ir(data: dict[str, Any]) -> TimelineIR:
             speed=float(c.get("speed") or 1.0),
             transform=Transform(),
             audio=AudioSettings(),
+            meta=clip_meta,
         ))
 
     markers = [
