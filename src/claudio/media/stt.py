@@ -1,14 +1,103 @@
 """claudio.media.stt — Speech-to-Text (ElevenLabs Scribe v2 + mlx-whisper + faster-whisper) + voice-energy alignment."""
 from __future__ import annotations
 
+import ctypes
+import importlib.util
 import json
 import os
+import site
+import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from claudio import config
+
+_CUDA_PRELOADED = False
+_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _norm_language(language: str | None) -> str | None:
+    if language is None:
+        return None
+    s = str(language).strip().lower()
+    if not s or s == "auto":
+        return None
+    return s
+
+
+def _nvidia_lib_dirs() -> list[Path]:
+    """Locate pip-installed `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` DLL (Windows) or .so (Linux) dirs."""
+    sub = "bin" if os.name == "nt" else "lib"
+    roots: list[Path] = []
+    try:
+        spec = importlib.util.find_spec("nvidia")
+        if spec and spec.submodule_search_locations:
+            roots.extend(Path(p) for p in spec.submodule_search_locations)
+    except Exception:
+        pass
+    for base in (*site.getsitepackages(), site.getusersitepackages(), *sys.path):
+        if not base:
+            continue
+        cand = Path(base) / "nvidia"
+        if cand.is_dir():
+            roots.append(cand)
+
+    found: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pkg in ("cublas", "cudnn", "cuda_runtime", "nvjitlink"):
+            d = root / pkg / sub
+            key = str(d.resolve()) if d.is_dir() else ""
+            if key and key not in seen:
+                seen.add(key)
+                found.append(d)
+    return found
+
+
+def preload_cuda_libs() -> list[str]:
+    """Register pip-bundled CUDA/cuDNN library dirs so CTranslate2 finds them on Windows & Linux/WSL."""
+    global _CUDA_PRELOADED
+    if _CUDA_PRELOADED:
+        return []
+    _CUDA_PRELOADED = True
+    loaded: list[str] = []
+    dirs = _nvidia_lib_dirs()
+    if not dirs:
+        return loaded
+
+    if os.name == "nt":
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        for d in dirs:
+            ds = str(d)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(ds))
+                except OSError:
+                    pass
+            if ds not in path_parts:
+                path_parts.insert(0, ds)
+            loaded.append(ds)
+        os.environ["PATH"] = os.pathsep.join(path_parts)
+    else:
+        ld_parts = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+        for d in dirs:
+            ds = str(d)
+            if ds not in ld_parts:
+                ld_parts.insert(0, ds)
+            for pattern in ("libcublas*.so*", "libcudnn*.so*"):
+                for so in sorted(d.glob(pattern)):
+                    try:
+                        ctypes.CDLL(str(so), mode=ctypes.RTLD_GLOBAL)
+                        loaded.append(str(so))
+                    except OSError:
+                        pass
+        if ld_parts:
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(ld_parts)
+    return loaded
 
 
 def elevenlabs_key() -> str | None:
@@ -94,20 +183,23 @@ def words_in_range(
     return out
 
 
-def transcribe_scribe(audio_path: str | Path, language: str = "pt") -> dict[str, Any]:
-    """Transcribe via ElevenLabs Scribe v2 API with word timestamps."""
+def transcribe_scribe(audio_path: str | Path, language: str | None = None) -> dict[str, Any]:
+    """Transcribe via ElevenLabs Scribe v2 API with word timestamps (auto-detects language when None)."""
     import httpx
 
     key = elevenlabs_key()
     if not key:
         raise RuntimeError("Chave ElevenLabs ausente (~/.config/elevenlabs/api_key)")
     model_id = str(config.env("SCRIBE_MODEL", "scribe_v2"))
-    lang_code = "por" if language.startswith("pt") else language
+    lang = _norm_language(language)
+    form_data: dict[str, str] = {"model_id": model_id, "timestamps_granularity": "word"}
+    if lang:
+        form_data["language_code"] = "por" if lang.startswith("pt") else lang
     with open(audio_path, "rb") as fh:
         r = httpx.post(
             "https://api.elevenlabs.io/v1/speech-to-text",
             headers={"xi-api-key": key},
-            data={"model_id": model_id, "language_code": lang_code, "timestamps_granularity": "word"},
+            data=form_data,
             files={"file": (Path(audio_path).name, fh, "audio/wav")},
             timeout=300.0,
         )
@@ -124,12 +216,14 @@ def transcribe_scribe(audio_path: str | Path, language: str = "pt") -> dict[str,
         for item in data.get("words", [])
         if item.get("type", "word") == "word" and item.get("text", "").strip()
     ]
-    return {"engine": "elevenlabs", "language": language, "text": data.get("text", ""), "words": words}
+    detected_lang = data.get("language_code") or lang or "auto"
+    return {"engine": "elevenlabs", "language": detected_lang, "text": data.get("text", ""), "words": words}
 
 
-def transcribe_whisper(audio_path: str | Path, language: str = "pt", vocabulary: str | None = None) -> dict[str, Any]:
-    """Local transcription: mlx-whisper on Apple Silicon, faster-whisper (batched CUDA/CPU) elsewhere."""
+def transcribe_whisper(audio_path: str | Path, language: str | None = None, vocabulary: str | None = None) -> dict[str, Any]:
+    """Local transcription: mlx-whisper on Apple Silicon, faster-whisper (batched CUDA with full inference CPU fallback) elsewhere."""
     model_name = str(config.env("WHISPER", "large-v3-turbo"))
+    lang = _norm_language(language)
     prompt = f"Termos e nomes corretos: {vocabulary}." if vocabulary else None
 
     if config.IS_MAC:
@@ -137,13 +231,14 @@ def transcribe_whisper(audio_path: str | Path, language: str = "pt", vocabulary:
             import mlx_whisper  # type: ignore
 
             repo = str(config.env("MLX_MODEL", f"mlx-community/whisper-{model_name}"))
-            res = mlx_whisper.transcribe(
-                str(audio_path),
-                path_or_hf_repo=repo,
-                language=language,
-                word_timestamps=True,
-                initial_prompt=prompt,
-            )
+            kw: dict[str, Any] = {
+                "path_or_hf_repo": repo,
+                "word_timestamps": True,
+                "initial_prompt": prompt,
+            }
+            if lang:
+                kw["language"] = lang
+            res = mlx_whisper.transcribe(str(audio_path), **kw)
             words = [
                 {
                     "w": w["word"].strip(),
@@ -155,40 +250,54 @@ def transcribe_whisper(audio_path: str | Path, language: str = "pt", vocabulary:
                 for w in seg.get("words", [])
                 if w.get("word", "").strip()
             ]
-            return {"engine": "whisper-mlx", "language": res.get("language", language), "text": res.get("text", ""), "words": words}
+            return {"engine": "whisper-mlx", "language": res.get("language") or lang or "auto", "text": res.get("text", ""), "words": words}
         except ImportError:
             pass
 
+    use_gpu = str(config.env("GPU", "1")) != "0" and not config.IS_MAC
+    if use_gpu:
+        preload_cuda_libs()
+
     from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
 
-    device = "cuda" if str(config.env("GPU", "1")) != "0" and not config.IS_MAC else "cpu"
-    compute = "float16" if device == "cuda" else "int8"
-    try:
-        model = WhisperModel(model_name, device=device, compute_type=compute)
-    except Exception:
-        model = WhisperModel(model_name, device="cpu", compute_type="int8")
-
     batch = int(config.env("WHISPER_BATCH", "8"))
-    if batch > 1:
-        pipe = BatchedInferencePipeline(model=model)
-        segs, info = pipe.transcribe(str(audio_path), language=language, word_timestamps=True, batch_size=batch, initial_prompt=prompt)
-    else:
-        segs, info = model.transcribe(str(audio_path), language=language, word_timestamps=True, vad_filter=True, initial_prompt=prompt)
 
-    words = []
-    texts = []
-    for seg in segs:
-        texts.append(seg.text.strip())
-        for w in seg.words or []:
-            if w.word.strip():
-                words.append({"w": w.word.strip(), "s": round(float(w.start), 3), "e": round(float(w.end), 3), "p": round(float(w.probability), 3)})
-    return {"engine": "whisper", "language": getattr(info, "language", language), "text": " ".join(texts), "words": words}
+    def _run(dev: str, comp: str) -> dict[str, Any]:
+        model = WhisperModel(model_name, device=dev, compute_type=comp)
+        if batch > 1:
+            pipe = BatchedInferencePipeline(model=model)
+            segs, info = pipe.transcribe(str(audio_path), language=lang, word_timestamps=True, batch_size=batch, initial_prompt=prompt)
+        else:
+            segs, info = model.transcribe(str(audio_path), language=lang, word_timestamps=True, vad_filter=True, initial_prompt=prompt)
+        words: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for seg in segs:
+            texts.append(seg.text.strip())
+            for w in seg.words or []:
+                if w.word.strip():
+                    words.append({"w": w.word.strip(), "s": round(float(w.start), 3), "e": round(float(w.end), 3), "p": round(float(w.probability), 3)})
+        return {
+            "engine": f"whisper-{dev}",
+            "language": getattr(info, "language", None) or lang or "auto",
+            "text": " ".join(texts),
+            "words": words,
+        }
+
+    if use_gpu:
+        try:
+            return _run("cuda", "float16")
+        except Exception as exc:
+            # Missing cuBLAS/cuDNN or unsupported GPU often only raises during inference (not model init)
+            fb = _run("cpu", "int8")
+            fb["stt_error"] = f"CUDA fallback->CPU: {str(exc)[:160]}"
+            return fb
+    return _run("cpu", "int8")
 
 
 def transcribe(
     audio_path: str | Path,
     *,
-    language: str = "pt",
+    language: str | None = None,
     vocabulary: str | None = None,
     engine: str | None = None,
 ) -> dict[str, Any]:

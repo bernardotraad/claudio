@@ -12,10 +12,12 @@ Serves:
 from __future__ import annotations
 
 import asyncio
+import secrets
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from claudio import __version__, config
@@ -63,12 +65,51 @@ class ProviderSelectBody(BaseModel):
     model: str
 
 
-def create_app() -> FastAPI:
+def _origin_allowed(origin: str | None) -> bool:
+    """Allow native UXP/local clients and reject cross-site browser origins (CSWSH/CSRF protection)."""
+    if not origin:
+        return True
+    o = origin.strip().lower()
+    if o in ("null", "file://") or o.startswith("uxp://"):
+        return True
+    if o.startswith(("http://127.0.0.1:", "http://localhost:")) or o in ("http://127.0.0.1", "http://localhost"):
+        return True
+    return False
+
+
+def _extract_token(headers: Any, query_params: Any) -> str:
+    tok = headers.get("x-claudio-token")
+    if tok:
+        return str(tok).strip()
+    auth = headers.get("authorization")
+    if auth and str(auth).lower().startswith("bearer "):
+        return str(auth)[7:].strip()
+    q = query_params.get("token")
+    return str(q).strip() if q else ""
+
+
+def create_app(*, auth_token: str | None = None, require_auth: bool = True) -> FastAPI:
     app = FastAPI(title="Cláudio v2 Daemon", version=__version__)
     hub = PremiereHub()
     chat = ChatSession(hub)
+    expected_token = (auth_token if auth_token is not None else config.ensure_daemon_token()) if require_auth else ""
     app.state.hub = hub
     app.state.chat = chat
+    app.state.auth_token = expected_token
+
+    @app.middleware("http")
+    async def security_guard(request: Request, call_next):
+        origin = request.headers.get("origin")
+        if not _origin_allowed(origin):
+            return JSONResponse({"detail": "Origin não autorizada"}, status_code=403)
+        if require_auth and request.url.path.startswith("/api/"):
+            supplied = _extract_token(request.headers, request.query_params)
+            if not supplied or not secrets.compare_digest(supplied, expected_token):
+                return JSONResponse(
+                    {"detail": "Token do daemon ausente ou inválido (X-Claudio-Token)"},
+                    status_code=401,
+                )
+        return await call_next(request)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -106,8 +147,21 @@ def create_app() -> FastAPI:
         chat.model = body.model.strip()
         return {"ok": True, "active_provider": chat.provider, "active_model": chat.model}
 
+    async def _check_ws_security(ws: WebSocket) -> bool:
+        if not _origin_allowed(ws.headers.get("origin")):
+            await ws.close(code=4403, reason="Origin bloqueada")
+            return False
+        if require_auth:
+            supplied = _extract_token(ws.headers, ws.query_params)
+            if not supplied or not secrets.compare_digest(supplied, expected_token):
+                await ws.close(code=4401, reason="Token inválido")
+                return False
+        return True
+
     @app.websocket("/ws/premiere")
     async def ws_premiere(ws: WebSocket) -> None:
+        if not await _check_ws_security(ws):
+            return
         await hub.attach_premiere(ws)
         try:
             while True:
@@ -118,6 +172,8 @@ def create_app() -> FastAPI:
 
     @app.websocket("/ws/panel")
     async def ws_panel(ws: WebSocket) -> None:
+        if not await _check_ws_security(ws):
+            return
         await hub.attach_panel(ws)
         try:
             while True:
@@ -206,9 +262,10 @@ def create_app() -> FastAPI:
                 res = await asyncio.to_thread(
                     indexer.index_folder,
                     folder, store,
-                    language=payload.get("language", "pt"),
+                    language=payload.get("language"),
                     vocabulary=payload.get("vocabulary"),
                     skip_stt=bool(payload.get("skip_stt", False)),
+                    sidecars=bool(payload.get("sidecars", False)),
                     progress=_prog,
                 )
                 await _step(1.0, f"{res['indexed']}/{res['total']} clipes indexados", state="done")

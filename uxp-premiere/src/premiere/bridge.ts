@@ -456,24 +456,25 @@ export class PremiereBridge {
     return { ok: true, track: `V${newVideoTrackIndex + 1}` };
   }
 
-  async addCaptionTrack(srtPath: string): Promise<{ ok: boolean; imported: boolean; note?: string }> {
+  async addCaptionTrack(srtPath: string): Promise<{ ok: boolean; imported: boolean; track_created: boolean; note?: string }> {
     const ppro = this.ensurePpro();
     const project = await ppro.Project.getActiveProject();
     const seq = await project?.getActiveSequence();
     if (!project || !seq) throw new Error("Abra uma sequência ativa para importar legendas.");
     const { item } = await this.ensureImported(project, srtPath);
     if (seq.createCaptionTrack) {
-      const ok = await seq.createCaptionTrack(item, 0);
-      return { ok: Boolean(ok), imported: true };
+      const ok = Boolean(await seq.createCaptionTrack(item, 0));
+      return { ok, imported: true, track_created: ok };
     }
     return {
-      ok: true,
+      ok: false,
       imported: true,
-      note: "SRT importado no bin do projeto (arraste para a trilha C1 ou use Texto › Legendas › Importar legendas do arquivo).",
+      track_created: false,
+      note: "Esta build UXP do Premiere não expõe seq.createCaptionTrack(). O .srt foi importado no bin do projeto, mas a trilha C1 NÃO foi criada — arraste o .srt do bin para a timeline ou use Texto › Legendas › Importar legendas do arquivo.",
     };
   }
 
-  async placeMogrts(plan: { style: string; mogrt: string; blocks: Array<{ start: number; end: number; text: string; tempos: string }> }): Promise<{ ok: boolean; placed: number; track?: string; note?: string }> {
+  async placeMogrts(plan: { style: string; mogrt: string; blocks: Array<{ start: number; end: number; text: string; tempos: string }> }): Promise<{ ok: boolean; placed: number; imported?: boolean; track?: string; note?: string }> {
     const ppro = this.ensurePpro();
     const project = await ppro.Project.getActiveProject();
     const seq = await project?.getActiveSequence();
@@ -482,9 +483,10 @@ export class PremiereBridge {
     if (!seq.importMGT) {
       await this.ensureImported(project, plan.mogrt);
       return {
-        ok: true,
+        ok: false,
         placed: 0,
-        note: "Template MOGRT importado no projeto (Premiere UXP ainda não expõe importMGT direto para escrita em lote).",
+        imported: true,
+        note: "Template MOGRT importado no bin, mas esta build UXP do Premiere não expõe seq.importMGT() para colocar blocos em lote.",
       };
     }
     let placed = 0;

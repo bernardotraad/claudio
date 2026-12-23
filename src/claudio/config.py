@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import ssl
 import subprocess
@@ -37,7 +38,42 @@ if IS_MAC:
 CONFIG_DIR = Path(os.path.expanduser("~/.config/claudio"))
 SETTINGS_PATH = CONFIG_DIR / "settings.json"
 PROFILE_PATH = CONFIG_DIR / "perfil.json"
+DAEMON_TOKEN_PATH = CONFIG_DIR / "daemon.token"
 CACHE_DIR = Path(os.path.expanduser(os.environ.get("CLAUDIO_CACHE", "~/.cache/claudio-v2")))
+
+
+_EPHEMERAL_TOKEN: str | None = None
+
+
+def ensure_daemon_token() -> str:
+    """Return the shared local daemon token (env override or auto-generated 0600 file in ~/.config/claudio/)."""
+    global _EPHEMERAL_TOKEN
+    env_tok = os.environ.get("CLAUDIO_DAEMON_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    path = Path(os.environ.get("CLAUDIO_DAEMON_TOKEN_FILE", str(DAEMON_TOKEN_PATH)))
+    try:
+        if path.is_file():
+            existing = path.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+    except OSError:
+        pass
+    if _EPHEMERAL_TOKEN is None:
+        _EPHEMERAL_TOKEN = secrets.token_urlsafe(24)
+    token = _EPHEMERAL_TOKEN
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".token.tmp")
+        tmp.write_text(token + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return token
 
 VIDEO_EXT = {
     ".mp4", ".mov", ".mxf", ".mkv", ".avi", ".m4v", ".mts", ".m2ts",

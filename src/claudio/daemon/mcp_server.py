@@ -19,7 +19,7 @@ from claudio.dsp import autocut, captions as cap_dsp
 from claudio.dsp import cleanup, master_qc, multicam, music, qc, sfx, stereo, takes
 from claudio.extras import grammar, slowmo
 from claudio.knowledge import bench, clients, learn, recipes
-from claudio.media import clip_search, describe, indexer, people as people_mod, visual
+from claudio.media import clip_search, describe, indexer, people as people_mod, sidecars, visual
 from claudio.media.probe import probe_media
 from claudio.media.store import JobStore
 from claudio.motion import captions_render, mogrt, renderer, voiceover
@@ -49,6 +49,7 @@ mcp = FastMCP("claudio", instructions=INSTRUCTIONS)
 def _daemon_rpc(method: str, params: dict[str, Any] | None = None, timeout: float = 60.0) -> dict[str, Any]:
     r = httpx.post(
         f"{DAEMON_URL}/api/premiere/rpc",
+        headers={"X-Claudio-Token": config.ensure_daemon_token()},
         json={"method": method, "params": params or {}, "timeout": timeout},
         timeout=timeout + 5.0,
     )
@@ -79,14 +80,14 @@ def media_index(
     path: str | None = None,
     card: str | None = None,
     camera: str | None = None,
-    language: str = "pt",
+    language: str | None = None,
     vocabulary: str | None = None,
     model: str | None = None,
     wake: bool = True,
     force: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Indexar, decupar via VLM local (3060 + WoL) ou descarregar cartão. action: 'folder' | 'clip' | 'describe' | 'status' | 'ingest_card'."""
+    """Indexar, decupar via VLM (3060+WoL), gerar sidecars .md ou ingerir cartão. action: 'folder'|'clip'|'describe'|'sidecars'|'status'|'ingest_card'."""
     root = job_root or (str(config.job_of(folder or path or ".")) if (folder or path) else ".")
     if action == "ingest_card":
         if not card:
@@ -95,6 +96,8 @@ def media_index(
     store = JobStore(root)
     if action == "status":
         return {"jobs": store.list_jobs(), "clips_indexed": len(store.list_clips(indexed_only=True))}
+    if action == "sidecars":
+        return sidecars.write_sidecars(store)
     if action == "describe":
         return describe.describe_job(store, model=model, wake=wake, force=force)
     if action == "clip":
@@ -249,9 +252,22 @@ def media_inspect(
 # ───────────────────────────── 4–6. Análise Editorial ─────────────────────────────
 
 @mcp.tool()
-def analyze_takes(job_root: str, path: str, pause_gap: float = 0.7, prefer: str = "last") -> dict[str, Any]:
-    """Agrupa takes repetidos de diálogo, penaliza takes criticados e ranqueia o vencedor."""
+def analyze_takes(
+    job_root: str,
+    path: str,
+    action: str = "takes",
+    pause_gap: float = 0.7,
+    prefer: str = "last",
+    at_s: float | None = None,
+    music_path: str | None = None,
+    window_s: float = 0.4,
+) -> dict[str, Any]:
+    """Agrupa/ranqueia takes de diálogo (action='takes') ou encaixa corte em pausa/batida (action='snap', at_s)."""
     store = JobStore(job_root)
+    if action == "snap":
+        if at_s is None:
+            raise ValueError("at_s obrigatório para action='snap'")
+        return takes.snap_cut(path, at_s, store=store, music_path=music_path, window_s=window_s)
     rec = store.get_clip_by_path(path)
     if not rec:
         raise FileNotFoundError(f"Clipe não indexado no job: {path}")
@@ -280,13 +296,19 @@ def analyze_music(
     path: str,
     duration: float | None = None,
     video_path: str | None = None,
+    speech_ranges: list[list[float]] | None = None,
     n: int = 3,
 ) -> dict[str, Any]:
-    """Mapa musical e sync de áudio externo. action: 'map' | 'windows' | 'sync_audio' (sem limite de 120 s)."""
+    """Mapa musical, plano de trilha/ducking e sync de áudio externo. action: 'map'|'windows'|'plan'|'sync_audio'."""
     if action == "sync_audio":
         if not video_path:
             raise ValueError("video_path obrigatório para sync_audio")
         return music.sync_audio(video_path, path)
+    if action == "plan":
+        if not duration:
+            raise ValueError("duration obrigatória para plan")
+        sr = [(float(r[0]), float(r[1])) for r in (speech_ranges or []) if len(r) >= 2]
+        return music.build_music_plan(path, duration, speech_ranges=sr)
     m = music.music_map(path)
     if action == "windows":
         if not duration:
@@ -367,7 +389,21 @@ def premiere_build_sequence(
 ) -> Any:
     """Monta sequência validada pelo TimelineIR direto no Premiere via UXP (mode='native', SEM XML e SEM duplicar clipes; target='auto'|'active'|'new'|'clone_clean') ou exporta FCP7 XML (mode='xml' / offline)."""
     store = JobStore(job_root) if job_root else None
-    ir, warns = takes.fit_edit_to_ir(edit, store=store)
+    if edit.get("mode") == "selects" or edit.get("kind") == "selects":
+        if not store:
+            raise ValueError("job_root obrigatório para montar selects")
+        ir, warns = takes.make_selects_ir(
+            store,
+            name=str(edit.get("name") or "Cláudio — Selects"),
+            aspect=str(edit.get("aspect") or "9:16"),
+            fps=edit.get("fps"),
+            min_broll_len=float(edit.get("min_broll_len", 1.5)),
+            include_speech=bool(edit.get("include_speech", True)),
+            include_broll=bool(edit.get("include_broll", True)),
+            paths=edit.get("paths"),
+        )
+    else:
+        ir, warns = takes.fit_edit_to_ir(edit, store=store)
     ew = [w.model_dump() for w in editorial_warnings(ir)]
 
     use_native = (mode or "native").lower() == "native"

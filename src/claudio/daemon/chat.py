@@ -577,8 +577,11 @@ class ChatSession:
             exe, "-p", prompt,
             "--output-format", "stream-json",
             "--model", model,
-            "--dangerously-skip-permissions",
         ]
+        if str(config.env("AGY_SKIP_PERMISSIONS", "0")).strip().lower() in ("1", "true", "yes"):
+            args.append("--dangerously-skip-permissions")
+        else:
+            args.extend(["--mode", str(config.env("AGY_MODE", "auto"))])
         if self.agy_conversation_id:
             args.extend(["--conversation", self.agy_conversation_id])
 

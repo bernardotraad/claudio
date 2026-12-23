@@ -16,9 +16,10 @@ Na **v2**, o Cláudio foi reconstruído do zero para rodar **nativamente no macO
 - **Painel nativo no Premiere (`Cláudio v2`, UXP Manifest v5):** substitui a extensão CEP antiga e o `premiere-pro-mcp`. Funciona em 3 abas (**Chat**, **Fluxo** com ações locais que não gastam crédito de IA, e **Buscar** por fala/notas/imagem clicando para abrir no Source Monitor) + aba **Provedores**.
 - **Escolha seu provedor de IA (sem chave de API extra):** use suas contas já logadas via CLI — **Claude Code** (`/login`), **Gemini 4 via Antigravity CLI (`agy`)**, **ChatGPT/Codex CLI** ou **Ollama local** (ex.: `gemma4:12b` numa RTX 3060, inclusive com Wake-on-LAN via Home Assistant). Chaves de API continuam suportadas como fallback opcional.
 - **Decupagem visual de verdade + DSP local:**
-  - Transcrição local (`mlx-whisper` no Apple Silicon, `faster-whisper` CUDA no Windows), separação de takes repetidos, remoção de falas descartadas e detecção de câmera/Log (`S-Log3`, `C-Log3`, etc.).
+  - Transcrição local com autodetecção de idioma (`mlx-whisper` no Apple Silicon, `faster-whisper` CUDA com pré-carga automática de DLLs e fallback seguro para CPU no Windows, além de NVDEC com fallback CPU), separação de takes repetidos, *snap cut*, geração de *selects* com marcadores, sidecars legíveis (`<clipe>.md` + `_CLAUDIO.md`) e detecção de câmera/Log (`S-Log3`, `C-Log3`, etc.).
   - Decupagem visual em tira **2×2 (4 quadros)** com VLM local (`gemma4:12b` na GPU) avaliando foco, estabilidade (*jerk*), enquadramento e ação para descartar takes tremidos ou desfocados antes do corte.
-  - Sincronização **multicâmera** estilo PluralEyes (GCC-PHAT + correção de drift), mapa musical (BPM, downbeats, drop, barras silenciosas), alinhamento de SFX pelo ataque/clímax e limpeza de estéreo/dual-mono.
+  - Sincronização **multicâmera** estilo PluralEyes (GCC-PHAT + correção de drift), mapa musical (BPM, downbeats, drop, plano de trilha com ducking automático), alinhamento de SFX pelo ataque/clímax e limpeza de estéreo/dual-mono.
+- **Segurança local por padrão:** o daemon em `127.0.0.1:7788` bloqueia origens web externas (`Origin` check em HTTP e WebSockets) e exige token compartilhado gerado automaticamente em `~/.config/claudio/daemon.token` (`0600`) — embutido automaticamente no seu `.ccx` local pelo `claudio install-uxp`.
 - **QC técnico antes de exportar (`premiere_qc`):** checagem de buracos na timeline, loudness EBU R128 (LUFS + True Peak), fold-down para mono (celular), tags de cor Rec.709, ritmo visual e *flash frames*.
 - **Overlays, tipografia cinética e legendas:** `.srt` limpo, legendas/overlays RGBA (`PNG-in-MOV` ou `ProRes 4444`) via Playwright, presets cinéticos e compatibilidade com a skill `motion-designer`.
 - **MCP enxuto (16 ferramentas):** ~15× menor no contexto do LLM do que a v1 (~4k tokens vs ~120k), mantendo índice SQLite (`_claudio/job.db` com FTS5 e fingerprint `xxHash64` para mover o projeto entre Windows e Mac sem perder o índice).
@@ -288,8 +289,14 @@ Se você já usava o **Cláudio v1**, **não precisa começar do zero**: suas pr
    - No **Creative Cloud › Plugins › Gerenciar plugins**, desinstale o plugin UXP do `premiere-pro-mcp` (se instalado).
    - No **Claude Desktop** (MSIX: `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json`), remova as entradas `premiere-pro` e `claudio` que apontavam para `wsl.exe -d Ubuntu -- ...` e aponte `claudio` para `"$HOME\claudio\.venv\Scripts\claudio-mcp.exe"`.
 
-4. **Remova a WSL / Ubuntu (opcional — faça somente se você NÃO usa a WSL para mais nada!):**
-   > **Atenção:** `wsl --unregister Ubuntu` apaga permanentemente todos os arquivos dentro da distro Ubuntu. Só execute depois de confirmar o Passo 2 (backup de `~/.config/claudio` e conferência de que não há outros projetos lá dentro).
+4. **Instale o Cláudio v2 nativo no Windows** seguindo a **[Parte 1 (Passos 1 a 5)](#parte-1--instalação-limpa-direto-para-a-v2)** e **VALIDE ANTES DE APAGAR A WSL:**
+   - Com GPU NVIDIA (RTX 3060), use `uv sync --extra all --extra cuda --extra dev`.
+   - Ative o daemon silencioso no login com `uv run claudio autostart` (usa `pythonw.exe`, sem abrir janela preta).
+   - Teste `uv run claudio doctor` e **indexe pelo menos 1 clipe real** no Windows nativo confirmando que a transcrição foi salva no `job.db` e que a GPU foi usada (ou caiu limpo para CPU).
+   - Se você usava **RIFE** (slow-mo) ou **vozes locais** (Kokoro/Chatterbox), reinstale esses extras fora da WSL (`~/.local/opt/claudio-gpu`, `claudio-clone`, `Practical-RIFE`) caso continue usando.
+
+5. **Remova a WSL / Ubuntu (SOMENTE DEPOIS de validar o Passo 4 e se não usar a WSL para mais nada!):**
+   > **Atenção:** **NÃO remova a WSL antes de concluir o Passo 4 (teste real no Windows nativo)!** `wsl --unregister Ubuntu` apaga permanentemente todos os arquivos dentro da distro Ubuntu. Só execute depois de confirmar o backup de `~/.config/claudio`, conferir que não há outros projetos lá dentro e validar a indexação nativa no Windows.
    ```powershell
    # 1. Lista suas distros instaladas
    wsl --list --verbose
@@ -299,11 +306,6 @@ Se você já usava o **Cláudio v1**, **não precisa começar do zero**: suas pr
    wsl --unregister Ubuntu
    ```
    *(Opcional, em PowerShell como Administrador, caso queira desativar o recurso do Windows por completo: `dism.exe /online /disable-feature /featurename:Microsoft-Windows-Subsystem-Linux /norestart`.)*
-
-5. **Instale o Cláudio v2 nativo no Windows** seguindo a **[Parte 1 (Passos 1 a 5)](#parte-1--instalação-limpa-direto-para-a-v2)**.
-   - Com GPU NVIDIA (RTX 3060), use `uv sync --extra all --extra cuda --extra dev`.
-   - Ative o daemon silencioso no login com `uv run claudio autostart` (usa `pythonw.exe`, sem abrir janela preta).
-   - Teste com `uv run claudio doctor`, abra o Premiere Pro e verifique o painel **Janela › Plugins › Cláudio v2**.
 
 ---
 
@@ -316,8 +318,8 @@ Se você já usava o **Cláudio v1**, **não precisa começar do zero**: suas pr
 | `uv run claudio install-uxp --out ./claudio-v2.ccx` | Compila e empacota o plugin UXP `.ccx` para o Premiere Pro |
 | `uv run claudio doctor` | Checa Python, `ffmpeg`, CLIs de IA, perfil, receitas, Ollama e extras GPU |
 | `uv run claudio bench` | Roda benchmark local determinístico (sem gastar crédito de IA) |
-| `uv run pytest -q` | Roda a suíte de testes Python (50 testes) |
-| `npm --prefix uxp-premiere test` | Roda a suíte de testes da bridge UXP (6 testes) |
+| `uv run pytest -q` | Roda a suíte de testes Python |
+| `npm --prefix uxp-premiere test` | Roda a suíte de testes da bridge UXP |
 
 ---
 

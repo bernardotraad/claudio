@@ -45,17 +45,18 @@ def test_typed_artifact_extraction_without_regex():
 
 
 def test_daemon_websocket_premiere_and_panel_sync(tmp_path: Path):
-    app = create_app()
-    client = TestClient(app)
+    tok = "test-secret-token"
+    app = create_app(auth_token=tok)
+    client = TestClient(app, headers={"X-Claudio-Token": tok})
 
     assert client.get("/health").json()["premiere_connected"] is False
 
-    with client.websocket_connect("/ws/panel") as panel_ws:
+    with client.websocket_connect(f"/ws/panel?token={tok}") as panel_ws:
         init_msg = panel_ws.receive_json()
         assert init_msg["type"] == "premiere_state"
         assert init_msg["state"]["connected"] is False
 
-        with client.websocket_connect("/ws/premiere") as ppro_ws:
+        with client.websocket_connect(f"/ws/premiere?token={tok}") as ppro_ws:
             connected_ev = panel_ws.receive_json()
             assert connected_ev["type"] == "premiere_state"
             assert connected_ev["state"]["connected"] is True
@@ -103,19 +104,51 @@ def test_multi_provider_bridge_and_status():
     assert len(parsed["receitas"]) >= 10
     assert arts == [] and imgs == []
 
-    app = create_app()
-    client = TestClient(app)
+    tok = "test-secret-token"
+    app = create_app(auth_token=tok)
+    client = TestClient(app, headers={"X-Claudio-Token": tok})
     r = client.get("/api/providers")
     assert r.status_code == 200
     ids = [p["id"] for p in r.json()["providers"]]
     assert ids == ["claude", "gemini", "openai", "ollama"]
 
 
+def test_daemon_security_blocks_missing_token_and_external_origin():
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    tok = "strict-token-123"
+    app = create_app(auth_token=tok)
+    client = TestClient(app)
+
+    # /health stays open for liveness, /api/* requires token
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/providers").status_code == 401
+    assert client.get("/api/providers", headers={"X-Claudio-Token": "wrong"}).status_code == 401
+    assert client.get("/api/providers", headers={"X-Claudio-Token": tok}).status_code == 200
+
+    # External browser Origin is ALWAYS blocked (even with valid token!)
+    r_evil = client.get("/api/providers", headers={"X-Claudio-Token": tok, "Origin": "https://evil.example"})
+    assert r_evil.status_code == 403
+
+    # WebSockets reject missing token (4401) and external Origin (4403)
+    with pytest.raises(WebSocketDisconnect) as exc_unauth:
+        with client.websocket_connect("/ws/panel"):
+            pass
+    assert exc_unauth.value.code == 4401
+
+    with pytest.raises(WebSocketDisconnect) as exc_origin:
+        with client.websocket_connect(f"/ws/panel?token={tok}", headers={"Origin": "https://evil.example"}):
+            pass
+    assert exc_origin.value.code == 4403
+
+
 def test_per_project_chat_history_persists_and_resets(tmp_path: Path):
     proj = tmp_path / "meu_projeto.prproj"
     proj.write_bytes(b"")
 
-    app1 = create_app()
+    tok = "test-secret-token"
+    app1 = create_app(auth_token=tok)
     app1.state.chat.load_for_project(str(proj))
     app1.state.chat.session_id = "sess-abc-123"
     app1.state.chat._record_event({"kind": "user", "text": "faz um qc"})
@@ -125,8 +158,8 @@ def test_per_project_chat_history_persists_and_resets(tmp_path: Path):
     assert chat_file.is_file()
 
     # Fresh daemon instance reloads exact conversation + Claude session_id
-    app2 = create_app()
-    c2 = TestClient(app2)
+    app2 = create_app(auth_token=tok)
+    c2 = TestClient(app2, headers={"X-Claudio-Token": tok})
     res = c2.get("/api/chat/history", params={"project": str(proj)}).json()
     assert res["session_id"] == "sess-abc-123"
     assert [e["text"] for e in res["events"]] == ["faz um qc", "Tudo limpo!"]

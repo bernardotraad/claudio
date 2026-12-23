@@ -349,3 +349,60 @@ def plan_ducking_keyframes(
             kfs.append(AudioKeyframe(time_s=fo_start, db=last_db))
         kfs.append(AudioKeyframe(time_s=round(duration_s, 3), db=-40.0))
     return kfs
+
+
+def build_music_plan(
+    music_path: str | Path,
+    duration_s: float,
+    *,
+    speech_ranges: list[tuple[float, float]] | None = None,
+    target_under_speech_lufs: float = -30.0,
+    target_open_lufs: float = -14.0,
+    fade_in_s: float = 1.0,
+    fade_out_s: float = 1.5,
+    min_open_gap_s: float = 2.5,
+) -> dict[str, Any]:
+    """Plan a beat-aligned music window, loudness-calibrated levels, and ready-to-apply ducking keyframes."""
+    m = music_map(music_path)
+    wins = music_windows(m, duration_s, n=3)
+    chosen = wins[0] if wins else {"start": (m["downbeats"] or [0.0])[0], "end": min(m["duration"], duration_s)}
+    src_in = float(chosen["start"])
+    src_out = min(float(m["duration"]), src_in + float(duration_s))
+    needs_loop = (m["duration"] - src_in) < duration_s - 0.25
+
+    # Estimate integrated loudness of the selected music window (RMS dBFS proxy)
+    x = decode_mono(music_path, 16000, src_in, max(1.0, src_out - src_in))
+    rms = float(np.sqrt(np.mean(x ** 2) + 1e-12)) if len(x) else 0.1
+    est_lufs = round(20.0 * math.log10(rms + 1e-12) - 0.7, 1)
+
+    under_db = round(max(-36.0, min(6.0, target_under_speech_lufs - est_lufs)), 1)
+    open_db = round(max(-24.0, min(6.0, target_open_lufs - est_lufs)), 1)
+    gaps_db = round(max(under_db + 4.0, open_db - 4.0), 1)
+
+    norm_speech = [(float(a), float(b)) for a, b in (speech_ranges or []) if float(b) > float(a)]
+    kfs = plan_ducking_keyframes(
+        norm_speech,
+        duration_s,
+        under_db=under_db,
+        gaps_db=gaps_db,
+        ends_db=open_db,
+        min_gap_s=min_open_gap_s,
+        fade_in_s=fade_in_s,
+        fade_out_s=fade_out_s,
+    )
+    return {
+        "path": m["path"],
+        "nle_path": m["nle_path"],
+        "bpm": m["bpm"],
+        "beat_sec": m["beat_sec"],
+        "duration_s": round(float(duration_s), 3),
+        "src_in_s": round(src_in, 4),
+        "src_out_s": round(src_out, 4),
+        "needs_loop": needs_loop,
+        "estimated_music_lufs": est_lufs,
+        "under_speech_db": under_db,
+        "gaps_db": gaps_db,
+        "open_db": open_db,
+        "alternatives": wins[1:],
+        "keyframes": [{"time_s": kf.time_s, "db": kf.db} for kf in kfs],
+    }

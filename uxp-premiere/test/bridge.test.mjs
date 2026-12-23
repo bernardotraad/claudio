@@ -519,3 +519,24 @@ test("buildSequence commits In/Out in a separate transaction BEFORE overwrite an
   assert.equal((await getList(placedByAudioTrack, 0)[0].getInPoint()).seconds, 2.5);
   assert.equal(getList(placedByAudioTrack, 3).length, 0);
 });
+
+test("addCaptionTrack reports honest ok=false and track_created=false when Premiere lacks createCaptionTrack", async () => {
+  const { ppro } = makeMockPremiere();
+  const project = await ppro.Project.getActiveProject();
+  const seq = await project.getActiveSequence();
+  const srtItem = { name: "legenda.srt", getMediaFilePath: async () => "/job/legendas/legenda.srt" };
+  project.getRootItem = async () => ({ getItems: async () => [srtItem] });
+  ppro.ClipProjectItem = { cast: (it) => (it && it.getMediaFilePath ? it : null) };
+
+  const bridge = new PremiereBridge(ppro);
+  const resNoApi = await bridge.addCaptionTrack("/job/legendas/legenda.srt");
+  assert.equal(resNoApi.ok, false);
+  assert.equal(resNoApi.imported, true);
+  assert.equal(resNoApi.track_created, false);
+
+  seq.createCaptionTrack = async () => true;
+  const resWithApi = await bridge.addCaptionTrack("/job/legendas/legenda.srt");
+  assert.equal(resWithApi.ok, true);
+  assert.equal(resWithApi.imported, true);
+  assert.equal(resWithApi.track_created, true);
+});

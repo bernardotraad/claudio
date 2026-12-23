@@ -11,6 +11,7 @@ import difflib
 import math
 import re
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -686,3 +687,144 @@ def fit_edit_to_ir(edit: dict[str, Any], store: JobStore | None = None) -> tuple
         metadata={"aspect": aspect, "pace": pace, "bpm": m["bpm"] if m else None},
     )
     return ir, warns
+
+
+# ───────────────────────────── Snap Cut & Make Selects ─────────────────────────────
+
+def snap_cut(
+    path: str | Path,
+    at_s: float,
+    *,
+    store: JobStore | None = None,
+    music_path: str | Path | None = None,
+    mode: str = "auto",
+    window_s: float = 0.4,
+) -> dict[str, Any]:
+    """Snap a proposed cut timestamp to the nearest beat (when music_path given) or speech pause/word edge."""
+    at = max(0.0, float(at_s))
+    win = max(0.05, float(window_s))
+
+    if music_path and mode in ("auto", "beat", "downbeat"):
+        mm = music_map(music_path)
+        pts = mm["downbeats"] if mode == "downbeat" else mm["beats"]
+        cands = [float(b) for b in pts if abs(float(b) - at) <= win]
+        if cands:
+            best = min(cands, key=lambda b: abs(b - at))
+            return {
+                "requested_s": round(at, 4),
+                "snapped_s": round(best, 4),
+                "delta_s": round(best - at, 4),
+                "reason": "downbeat" if mode == "downbeat" else "beat",
+                "bpm": mm["bpm"],
+            }
+
+    if store:
+        rec = store.get_clip_by_path(config.local_path(str(path)))
+        if rec:
+            words = store.get_words(rec["clip_id"])
+            if words:
+                # Candidate cut edges: midpoints of gaps between words + just before first / after last word
+                edges: list[tuple[float, str]] = []
+                edges.append((max(0.0, words[0]["s"] - 0.04), "speech_start"))
+                for a, b in zip(words, words[1:]):
+                    gap = b["s"] - a["e"]
+                    if gap >= 0.04:
+                        edges.append(((a["e"] + b["s"]) / 2.0, "pause_mid"))
+                    else:
+                        edges.append((a["e"], "word_edge"))
+                edges.append((words[-1]["e"] + 0.04, "speech_end"))
+                nearby = [e for e in edges if abs(e[0] - at) <= win]
+                if nearby:
+                    # Prefer pause midpoints over tight word edges when both are close
+                    best_t, why = min(nearby, key=lambda e: (0 if e[1] == "pause_mid" else 1, abs(e[0] - at)))
+                    return {
+                        "requested_s": round(at, 4),
+                        "snapped_s": round(best_t, 4),
+                        "delta_s": round(best_t - at, 4),
+                        "reason": why,
+                    }
+
+    return {"requested_s": round(at, 4), "snapped_s": round(at, 4), "delta_s": 0.0, "reason": "unchanged"}
+
+
+def make_selects_ir(
+    store: JobStore,
+    *,
+    name: str = "Cláudio — Selects",
+    aspect: str = "9:16",
+    fps: str | None = None,
+    min_broll_len: float = 1.5,
+    max_windows_per_clip: int = 3,
+    include_speech: bool = True,
+    include_broll: bool = True,
+    paths: list[str] | None = None,
+) -> tuple[TimelineIR, list[str]]:
+    """Build a contiguous Selects TimelineIR combining winning speech takes + clean/hero b-roll windows with markers."""
+    from claudio.media import describe as desc_mod
+
+    clips = store.list_clips(indexed_only=True)
+    if paths:
+        want = {config.local_path(p).lower() for p in paths}
+        clips = [c for c in clips if config.local_path(c["path"]).lower() in want]
+
+    shots: list[dict[str, Any]] = []
+    extra_markers: list[tuple[int, str, str, str]] = []  # (shot_index, name, comment, color)
+
+    for rec in sorted(clips, key=lambda r: r["name"].lower()):
+        info = rec["info"]
+        if not info.has_video or info.is_still:
+            continue
+        cid = rec["clip_id"]
+        words = store.get_words(cid)
+        if include_speech and len(words) >= 4:
+            rep = takes_report(words)
+            for grp in rep.get("groups") or []:
+                win_take = grp.get("winner")
+                if not win_take or win_take["e"] <= win_take["s"]:
+                    continue
+                extra_markers.append((len(shots), f"Fala · {info.name}", win_take.get("text", "")[:120], "green"))
+                shots.append({
+                    "path": info.path,
+                    "in": max(0.0, float(win_take["s"]) - 0.06),
+                    "out": min(info.duration, float(win_take["e"]) + 0.08),
+                    "keep": True,
+                    "audio": "dialogue",
+                    "label": info.name,
+                })
+        elif include_broll:
+            qp = store.blob_dir(cid) / "q.npy"
+            if not qp.is_file():
+                continue
+            cuts = (rec.get("picture") or {}).get("cuts_sec") or []
+            vlm_logs = [lg for lg in store.get_logs(cid) if lg.get("source") == desc_mod.VLM_SOURCE]
+            bw = broll_windows(np.load(qp), cuts, min_len=min_broll_len, vlm_logs=vlm_logs or None)
+            for w in (bw.get("windows") or [])[:max_windows_per_clip]:
+                desc = w.get("description") or f"{w.get('camera', 'broll')} · score {w.get('score', '')}"
+                color = "cyan" if w.get("hero") else "blue"
+                prefix = "HERO" if w.get("hero") else "Select"
+                extra_markers.append((len(shots), f"{prefix} · {info.name}", str(desc)[:120], color))
+                shots.append({
+                    "path": info.path,
+                    "in": float(w["s"]),
+                    "out": float(w["e"]),
+                    "keep": True,
+                    "audio": "mute",
+                    "label": info.name,
+                })
+
+    if not shots:
+        raise ValueError("Nenhum take limpo ou b-roll utilizável encontrado para gerar selects.")
+
+    edit_spec: dict[str, Any] = {"name": name, "aspect": aspect, "shots": shots}
+    if fps:
+        edit_spec["fps"] = fps
+    ir, warns = fit_edit_to_ir(edit_spec, store=store)
+
+    # Attach marker at the exact timeline start of each selected clip
+    v1 = sorted([c for c in ir.video_clips() if c.track_index == 1], key=lambda c: c.tl_in_f)
+    F = ir.fps_float
+    markers = list(ir.markers)
+    for shot_idx, m_name, m_comment, m_color in extra_markers:
+        if 0 <= shot_idx < len(v1):
+            markers.append(Marker(at_s=round(v1[shot_idx].tl_in_f / F, 3), name=m_name, comment=m_comment, color=m_color))  # type: ignore[arg-type]
+    return ir.model_copy(update={"markers": markers}), warns

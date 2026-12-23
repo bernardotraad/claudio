@@ -7,6 +7,41 @@ import { PremiereBridge } from "./premiere/bridge";
 
 const DAEMON_HTTP = "http://127.0.0.1:7788";
 const DAEMON_WS = "ws://127.0.0.1:7788";
+let daemonToken = "";
+
+async function loadDaemonToken(): Promise<void> {
+  try {
+    const uxp = (globalThis as any).require?.("uxp");
+    const fs = uxp?.storage?.localFileSystem;
+    if (fs?.getPluginFolder) {
+      const folder = await fs.getPluginFolder();
+      const entry = await folder.getEntry("token.json");
+      const raw = await entry.read();
+      const parsed = JSON.parse(String(raw || "{}"));
+      if (parsed?.token) {
+        daemonToken = String(parsed.token).trim();
+        return;
+      }
+    }
+  } catch { /* fallback to fetch */ }
+  try {
+    const r = await fetch("./token.json");
+    if (r.ok) {
+      const parsed = await r.json();
+      if (parsed?.token) daemonToken = String(parsed.token).trim();
+    }
+  } catch { /* token optional in dev */ }
+}
+
+function daemonFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  if (daemonToken) headers["X-Claudio-Token"] = daemonToken;
+  return fetch(`${DAEMON_HTTP}${path}`, { ...init, headers });
+}
+
+function daemonWsUrl(path: string): string {
+  return daemonToken ? `${DAEMON_WS}${path}?token=${encodeURIComponent(daemonToken)}` : `${DAEMON_WS}${path}`;
+}
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 const bridge = new PremiereBridge();
@@ -308,7 +343,7 @@ function appendArtifactCard(artifact: { id?: string; kind: string; label: string
     if (btn.classList.contains("done")) return;
     btn.textContent = "Aplicando…";
     try {
-      const r = await fetch(`${DAEMON_HTTP}/api/actions/apply_artifact`, {
+      const r = await daemonFetch("/api/actions/apply_artifact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(artifact),
@@ -352,7 +387,7 @@ function persistSelection(prov: string, mdl: string, pushToDaemon = true) {
     localStorage.setItem("claudio_model", mdl);
   } catch { /* ignore storage restrictions */ }
   if (pushToDaemon) {
-    fetch(`${DAEMON_HTTP}/api/providers/select`, {
+    daemonFetch("/api/providers/select", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ provider: prov, model: mdl }),
@@ -387,7 +422,7 @@ function populateModelsForProvider(provId: string, preferredModel?: string) {
 
 async function refreshProviders() {
   try {
-    const r = await fetch(`${DAEMON_HTTP}/api/providers`);
+    const r = await daemonFetch("/api/providers");
     if (!r.ok) return;
     const data = await r.json();
     providersCache = data.providers || [];
@@ -452,7 +487,7 @@ async function saveApiKeys() {
     st.textContent = "Preencha ao menos uma chave.";
     return;
   }
-  const r = await fetch(`${DAEMON_HTTP}/api/providers/keys`, {
+  const r = await daemonFetch("/api/providers/keys", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -467,7 +502,7 @@ async function saveApiKeys() {
 }
 
 function connectPremiereBridge() {
-  premiereWs = new WebSocket(`${DAEMON_WS}/ws/premiere`);
+  premiereWs = new WebSocket(daemonWsUrl("/ws/premiere"));
   premiereWs.onopen = async () => {
     $("#conn-dot").className = "dot on";
     await pushState(true);
@@ -497,7 +532,7 @@ async function loadChatHistory(project: string | null) {
   loadedChatProject = key;
   try {
     const qs = project ? `?project=${encodeURIComponent(project)}` : "";
-    const r = await fetch(`${DAEMON_HTTP}/api/chat/history${qs}`);
+    const r = await daemonFetch(`/api/chat/history${qs}`);
     if (!r.ok) return;
     const data = await r.json();
     const events: any[] = data.events || [];
@@ -529,7 +564,7 @@ async function loadChatHistory(project: string | null) {
 }
 
 function connectPanelFeed() {
-  panelWs = new WebSocket(`${DAEMON_WS}/ws/panel`);
+  panelWs = new WebSocket(daemonWsUrl("/ws/panel"));
   panelWs.onopen = () => {
     setActivity(false);
     if (currentProject !== null || loadedChatProject === "__unloaded__") {
@@ -664,7 +699,7 @@ async function runLocalAction(action: string) {
     appendToolRow(`${meta.title} (local, sem crédito)`, meta.start);
   }
   try {
-    const r = await fetch(`${DAEMON_HTTP}/api/actions/${action}`, {
+    const r = await daemonFetch(`/api/actions/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ job_root: root, xml_path }),
@@ -734,7 +769,7 @@ async function runSearch() {
   }
   if (!q) return;
   box.innerHTML = `<div class="empty-desc">Buscando…</div>`;
-  const r = await fetch(`${DAEMON_HTTP}/api/search`, {
+  const r = await daemonFetch("/api/search", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ job_root: root, query: q, kind: currentSearchKind, limit: 25 }),
@@ -774,7 +809,7 @@ async function sendChat(overrideText?: string) {
   persistSelection(provider, model, true);
   setActivity(true, `${provider}/${model}`, null, "Enviando contexto e iniciando resposta…");
   try {
-    await fetch(`${DAEMON_HTTP}/api/chat/send`, {
+    await daemonFetch("/api/chat/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -839,9 +874,9 @@ function bindUI() {
   };
 
   onActivate($("#btn-send"), () => sendChat());
-  onActivate($("#btn-stop"), () => fetch(`${DAEMON_HTTP}/api/chat/stop`, { method: "POST" }));
+  onActivate($("#btn-stop"), () => daemonFetch("/api/chat/stop", { method: "POST" }));
   onActivate($("#btn-reset"), () =>
-    fetch(`${DAEMON_HTTP}/api/chat/reset`, {
+    daemonFetch("/api/chat/reset", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project: currentProject }),
@@ -868,8 +903,10 @@ function bindUI() {
 
 if (typeof document !== "undefined") {
   bindUI();
-  connectPremiereBridge();
-  connectPanelFeed();
-  setInterval(() => pushState(false), 2500);
-  setInterval(() => refreshProviders(), 30000);
+  loadDaemonToken().finally(() => {
+    connectPremiereBridge();
+    connectPanelFeed();
+    setInterval(() => pushState(false), 2500);
+    setInterval(() => refreshProviders(), 30000);
+  });
 }

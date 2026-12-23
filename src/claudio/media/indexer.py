@@ -98,15 +98,33 @@ def _analyze_picture(source_path: str, blob_dir: Path, info: MediaInfo) -> dict[
     th = max(2, int(round(tw * info.height / info.width / 2)) * 2)
     qraw = blob_dir / "q.gray"
     craw = blob_dir / "thumbs.rgb"
-    hw = ["-hwaccel", "videotoolbox"] if config.IS_MAC else []
-    config.run_cmd([
-        "ffmpeg", "-y", "-loglevel", "error", *hw, "-i", source_path,
-        "-filter_complex",
-        f"[0:v:0]split=2[a][b];[a]fps={QFPS},scale={qw}:{qh}:flags=area,format=gray[q];"
-        f"[b]fps=1/{THUMB_STEP}:round=near,scale={tw}:{th}:flags=area,format=rgb24[c]",
-        "-map", "[q]", "-f", "rawvideo", str(qraw),
-        "-map", "[c]", "-f", "rawvideo", str(craw),
-    ])
+    if config.IS_MAC:
+        hw_attempts: list[list[str]] = [["-hwaccel", "videotoolbox"], []]
+    elif str(config.env("GPU", "1")) != "0":
+        # Try NVDEC on NVIDIA GPUs, falling back to CPU software decode for 10-bit 4:2:2 (Canon R6 / Sony)
+        hw_attempts = [["-hwaccel", "cuda"], []]
+    else:
+        hw_attempts = [[]]
+
+    last_err: Exception | None = None
+    for hw in hw_attempts:
+        try:
+            config.run_cmd([
+                "ffmpeg", "-y", "-loglevel", "error", *hw, "-i", source_path,
+                "-filter_complex",
+                f"[0:v:0]split=2[a][b];[a]fps={QFPS},scale={qw}:{qh}:flags=area,format=gray[q];"
+                f"[b]fps=1/{THUMB_STEP}:round=near,scale={tw}:{th}:flags=area,format=rgb24[c]",
+                "-map", "[q]", "-f", "rawvideo", str(qraw),
+                "-map", "[c]", "-f", "rawvideo", str(craw),
+            ])
+            last_err = None
+            break
+        except Exception as exc:
+            last_err = exc
+            qraw.unlink(missing_ok=True)
+            craw.unlink(missing_ok=True)
+    if last_err is not None:
+        raise last_err
     q = np.fromfile(qraw, np.uint8)
     q = q[: (len(q) // (qw * qh)) * qw * qh].reshape(-1, qh, qw).astype(np.float32)
     qraw.unlink(missing_ok=True)
@@ -147,14 +165,18 @@ def index_clip(
     path: str | Path,
     store: JobStore,
     *,
-    language: str = "pt",
+    language: str | None = None,
     vocabulary: str | None = None,
     force: bool = False,
     skip_stt: bool = False,
     stt_engine: str | None = None,
     progress: Callable[[str, float], None] = lambda *_: None,
 ) -> dict[str, Any]:
-    """Index a single media clip into JobStore (idempotent by content_id)."""
+    """Index a single media clip into JobStore (idempotent by content_id).
+
+    Auto-detects spoken language when `language` is None/'auto'. Always inserts the `clips`
+    parent row BEFORE `replace_words()` so SQLite foreign keys never fail on 1st indexing.
+    """
     lp = config.local_path(str(path))
     cid = content_id(lp)
     existing = store.get_clip(cid)
@@ -180,6 +202,9 @@ def index_clip(
             info = info.model_copy(update={"color": detect_color_profile(info, sample)})
         except Exception:
             pass
+
+    # Persist the parent `clips` row BEFORE `replace_words()` so `words.clip_id -> clips(clip_id)` FK always succeeds!
+    store.upsert_clip(info, audio=audio_meta, picture=pic_meta, indexed=False)
 
     speech_meta = None
     eng = None
@@ -215,10 +240,11 @@ def index_folder(
     folder: str | Path,
     store: JobStore,
     *,
-    language: str = "pt",
+    language: str | None = None,
     vocabulary: str | None = None,
     force: bool = False,
     skip_stt: bool = False,
+    sidecars: bool = False,
     progress: Callable[[str, float, str], None] = lambda *_: None,
 ) -> dict[str, Any]:
     """Index every media clip in `folder` using the unified SQLite job tracker."""
@@ -265,7 +291,7 @@ def index_folder(
                 done += 1
             except Exception as e:
                 errors.append(f"{nm}: {e}")
-        result = {
+        result: dict[str, Any] = {
             "indexed": done,
             "total": total,
             "newly_indexed": done - cached,
@@ -275,6 +301,9 @@ def index_folder(
             "errors": errors,
             "db": str(store.db_path),
         }
+        if sidecars:
+            from claudio.media import sidecars as sidecars_mod
+            result["sidecars"] = sidecars_mod.write_sidecars(store)
         store.upsert_job(job_id, "index", "done", 1.0, "done", f"{done}/{total} clipes", result=result)
         return result
     except Exception as e:

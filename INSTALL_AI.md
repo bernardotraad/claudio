@@ -9,6 +9,7 @@
 
 1. **Nunca remova a WSL (`wsl --unregister`) nem apague pastas do usuário sem antes:**
    - fazer backup de `~/.config/claudio/` (e, no Windows com WSL, de `\\wsl$\<distro>\home\<user>\.config\claudio\`),
+   - concluir TODA a instalação da v2 no Windows nativo **e validar indexando 1 clipe real com transcrição na GPU/CPU** (somente depois disso oferecer a remoção da WSL!),
    - verificar se existem outros projetos/arquivos importantes dentro da WSL, e
    - obter **confirmação explícita** do usuário antes de executar `wsl --unregister`.
 2. **Nunca grave segredos, tokens ou chaves de API** no repositório Git nem no vault Obsidian. Chaves opcionais ficam apenas em `~/.config/claudio/keys.json` (permissão `0600`).
@@ -126,11 +127,14 @@ Verifique também e limpe entradas `premiere-pro` / `claudio` que chamem `wsl.ex
 - `%USERPROFILE%\.claude.json`
 - `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json` (Claude Desktop MSIX)
 
-### 2.3 Remoção segura da WSL no Windows (SOMENTE após confirmação explícita do usuário)
+### 2.3 Remoção segura da WSL no Windows (**EXECUTAR APENAS APÓS A SEÇÃO 4!**)
+
+> **REGRA CRÍTICA:** **NÃO** remova a WSL antes de terminar a **Seção 3 (Instalação da v2)** e validar a **Seção 4 (incluindo indexar 1 clipe real no Windows nativo com transcrição salva)**! Só volte aqui depois que o Windows nativo estiver 100% comprovado funcionando.
 
 1. Liste o que existe dentro da home do usuário na WSL (`wsl -d Ubuntu -- ls -la ~`) e informe o usuário se houver qualquer pasta além do Cláudio (ex.: `.ssh`, outros repositórios).
-2. **Aguarde confirmação explícita do usuário.**
-3. Somente após confirmado:
+2. Se o usuário usava **RIFE** ou **vozes locais** (Kokoro/Chatterbox), lembre de reinstalar `~/.local/opt/claudio-gpu` / `claudio-clone` / `Practical-RIFE` fora da WSL antes.
+3. **Aguarde confirmação explícita do usuário.**
+4. Somente após confirmado:
    ```powershell
    wsl --shutdown
    wsl --unregister Ubuntu
@@ -283,12 +287,14 @@ Antes de informar ao usuário que a instalação/migração terminou, execute **
    uv --directory "$REPO_DIR" run claudio doctor
    ```
    Esperado: exit code `0`, `ffmpeg` e `ffprobe` resolvidos, versão `2.1.x`+.
-3. **Daemon ativo na porta `7788` (e NÃO o `node` antigo da v1):**
+3. **Daemon ativo e autenticado na porta `7788` (e NÃO o `node` antigo da v1):**
    ```bash
-   curl -sS http://127.0.0.1:7788/api/providers
+   curl -sS http://127.0.0.1:7788/health
+   curl -sS -H "X-Claudio-Token: $(cat ~/.config/claudio/daemon.token)" http://127.0.0.1:7788/api/providers
    ```
-   Esperado: HTTP `200` com JSON contendo `providers` (`claude`, `gemini`, `openai`, `ollama`).
-4. **Plugin UXP instalado:** confirmar com o usuário que abriu o Premiere Pro (**Janela › Plugins › Cláudio v2**), que a bolinha de conexão ficou **verde** e que o provedor desejado aparece pronto na aba **Provedores**.
+   Esperado: `/health` HTTP `200` (`ok: true`) e `/api/providers` HTTP `200` com `claude`, `gemini`, `openai`, `ollama` (e `401` se chamado sem o token).
+4. **No Windows nativo (antes de qualquer remoção da WSL):** indexar 1 clipe real com áudio (`media_index(action="clip", path=...)`) e confirmar `n_words > 0` + `stt_engine` (`whisper-cuda` ou fallback `whisper-cpu`).
+5. **Plugin UXP instalado:** confirmar com o usuário que abriu o Premiere Pro (**Janela › Plugins › Cláudio v2**), que a bolinha de conexão ficou **verde** e que o provedor desejado aparece pronto na aba **Provedores**. *(Nota: o `claudio install-uxp` embute automaticamente o `daemon.token` local no `.ccx`; se o token mudar no futuro, basta rodar `claudio install-uxp` e reinstalar o `.ccx`.)*
 
 ---
 

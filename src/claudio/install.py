@@ -34,6 +34,11 @@ def package_uxp_ccx(out_ccx: str | Path | None = None, rebuild: bool = False) ->
     out = Path(out_ccx) if out_ccx else (uxp_dir / "claudio-v2-premiere.ccx")
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    # Bake the machine's local shared daemon token into dist/token.json (gitignored, local-only)
+    # so the Premiere UXP panel authenticates automatically against 127.0.0.1:7788 with zero copy-paste.
+    token_path = dist_dir / "token.json"
+    token_path.write_text(json.dumps({"token": config.ensure_daemon_token()}, indent=2) + "\n", encoding="utf-8")
+
     prefix = f"{plugin_id}/"
     files = sorted(f for f in dist_dir.rglob("*") if f.is_file() and not f.name.startswith("."))
     dirs = {prefix}
