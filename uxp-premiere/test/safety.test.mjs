@@ -8,9 +8,9 @@ const { PremiereBridge } = await import("data:text/javascript;base64," + Buffer.
 const T = (s) => ({ seconds: s });
 
 /** Premiere stand-in that really places/removes clips, creating tracks on demand. */
-function world({ media = [], clone = true, refuse = false, silent = false, v = 3, a = 2 } = {}) {
+function world({ media = [], clone = true, refuse = false, silent = false, ripple = false, oldText = false, blank = false, v = 3, a = 2 } = {}) {
   const overwrites = [], imports = [];
-  let io = [0, 5];
+  let io = [0, 5], inside = false; // real Premiere refuses a selection made outside a transaction
   const ti = (name, st, dur = 5, inS = 0) => ({
     name, getStartTime: async () => T(st), getEndTime: async () => T(st + dur), getInPoint: async () => T(inS),
     getComponentChain: async () => ({ getComponentCount: () => 0, getComponentAtIndex: () => null }),
@@ -36,17 +36,29 @@ function world({ media = [], clone = true, refuse = false, silent = false, v = 3
     getRootItem: async () => ({ folder: true, getItems: async () => bin }),
     importFiles: async (ps) => { imports.push(...ps); bin.push(...ps.map(item)); return true; },
     lockedAccess: (f) => f(),
-    executeTransaction: (f) => { const q = []; f({ addAction: (x) => { q.push(x); return true; } }); if (refuse) return false; if (!silent) q.forEach((x) => x.run()); return true; },
+    executeTransaction: (f) => { const q = []; inside = true; try { f({ addAction: (x) => { q.push(x); return true; } }); } finally { inside = false; } if (refuse) return false; if (!silent) q.forEach((x) => x.run()); return true; },
   };
   const ppro = {
     Project: { getActiveProject: async () => project }, TickTime: { createWithSeconds: async (s) => T(s) }, Constants: {},
     FolderItem: { cast: (i) => (i?.folder ? i : null) }, ClipProjectItem: { cast: (i) => (i?.p ? i : null) },
-    TrackItemSelection: { createEmptySelection: (cb) => { const s = { items: [], addItem(i) { s.items.push(i); return true; } }; cb(s); return true; } },
+    ...(oldText ? {} : { MogrtText: class {} }),
+    TrackItemSelection: { createEmptySelection: (cb) => { const s = { items: [], addItem(i) { if (!inside) return false; s.items.push(i); return true; } }; cb(s); return true; } },
     SequenceEditor: { getEditor: async (s) => ({
       createOverwriteItemAction: (i, t, vi, ai) => ({ run() {
         overwrites.push({ seq: s.name, media: i.p, v: vi, a: ai });
-        for (const [k, idx] of [["V", vi], ["A", ai]]) { while (s[k].length <= idx) s[k].push([]); s[k][idx] = s[k][idx].filter((x) => x.st !== t.seconds); s[k][idx].push(ti(i.name, t.seconds, io[1] - io[0], io[0])); }
+        for (const [k, idx] of [["V", vi], ["A", ai]]) { if (k === "A" && /png$/.test(i.p)) continue; // stills have no audio
+          while (s[k].length <= idx) s[k].push([]); s[k][idx] = s[k][idx].filter((x) => x.st !== t.seconds); s[k][idx].push(ti(i.name, t.seconds, io[1] - io[0], io[0])); }
       } }),
+      insertMogrtFromPath: (p, t, vi, ai) => {
+        if (vi >= s.V.length || ai >= s.A.length) throw new Error("Invalid parameter."); // real Premiere 27 behaviour
+        const it = ti(p.split("/").pop(), t.seconds);
+        let reads = 0; // the field name shows up first and its text a moment later
+        const text = blank ? "" : p.split("/").pop().replace(".mogrt", "");
+        const param = { displayName: "Texto", getStartValue: async () => (reads++ < 3 ? null : { getText: () => text }) };
+        it.getComponentChain = async () => ({ getComponentCount: () => 1, getComponentAtIndex: () => ({ getDisplayName: async () => "Graphic Parameters", getParamCount: () => 1, getParam: () => param }) });
+        if (ripple) s.V[0].forEach((x) => { x.getStartTime = async () => T(99); });
+        s.V[vi].push(it); return [it];
+      },
       createRemoveItemsAction: (sel) => ({ run() { for (const k of ["V", "A"]) s[k] = s[k].map((l) => l.filter((x) => !sel.items.includes(x))); } }),
     }) },
   };
@@ -107,4 +119,42 @@ test("set_motion without a matching parameter and captions without a track are n
   assert.equal(r.ok, false);
   assert.equal(r.applied, 0);
   assert.match(r.failed[0], /NÃO foi criada/);
+});
+
+const mogrts = { plan: { style: "social", mogrt: "/m.mogrt", spacer: "/nova_trilha.png", blocks: [{ mogrt: "/p/oi.mogrt", start: 1, end: 2, text: "oi", tempos: "0||1" }, { mogrt: "/p/tchau.mogrt", start: 2, end: 3, text: "tchau", tempos: "0||1" }] } };
+
+test("MOGRTs use an empty top track, or open one first when every track has clips", async () => {
+  const free = world({ v: 3 });
+  free.user.V[1].push(free.ti("clipe", 0));
+  const r1 = await free.rpc("placeMogrts", mogrts);
+  assert.deepEqual([r1.ok, r1.placed, r1.track, free.imports.length], [true, 2, "V3", 0], r1.note);
+  assert.deepEqual(free.user.V[2].map((x) => x.name), ["oi.mogrt", "tchau.mogrt"]);
+
+  const full = world({ v: 1 });
+  full.user.V[0].push(full.ti("clipe", 0));
+  const r2 = await full.rpc("placeMogrts", mogrts);
+  assert.deepEqual([r2.ok, r2.track, full.user.V.length], [true, "V2", 2], r2.note);
+  assert.deepEqual(full.user.V[1].map((x) => x.name), ["oi.mogrt", "tchau.mogrt"], "the helper still must not stay in the timeline");
+  assert.equal(full.user.V[0].length, 1);
+});
+
+test("MOGRTs that push the editor's clips are reported, not called done", async () => {
+  const w = world({ v: 2, ripple: true });
+  w.user.V[0].push(w.ti("clipe", 0));
+  const r = await w.rpc("placeMogrts", mogrts);
+  assert.equal(r.ok, false);
+  assert.match(r.note, /Ctrl\+Z/);
+});
+
+test("MOGRT captions that came out blank are reported; a plan without ready files places nothing", async () => {
+  const blank = await world({ blank: true }).rpc("placeMogrts", mogrts);
+  assert.equal(blank.ok, false);
+  assert.match(blank.note, /0 com o texto conferido.*outro texto/);
+  const old = await world({ oldText: true }).rpc("placeMogrts", mogrts);
+  assert.equal(old.ok, true);
+  assert.match(old.note, /confira na tela/);
+  const w = world();
+  const r = await w.rpc("placeMogrts", { plan: { ...mogrts.plan, blocks: [{ start: 1, end: 2, text: "oi", tempos: "0||1" }] } });
+  assert.deepEqual([r.ok, r.placed, w.user.V.flat().length], [false, 0, 0]);
+  assert.match(r.note, /Gere as legendas MOGRT de novo/);
 });

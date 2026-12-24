@@ -408,3 +408,73 @@ def test_caption_kit_escapes_text_and_switches_cue_on_time(tmp_path):
         read = lambda t: page.evaluate(f"(window.seek({t}), document.querySelector('.cl-cap-line').textContent)")
         assert read(0.2) == "<b> &lt;" and read(1.0) == "dois"
         b.close()
+
+
+def test_after_effects_script_starts_the_way_each_system_needs(tmp_path, monkeypatch):
+    from claudio.motion import mogrt
+    calls = []
+    monkeypatch.setattr(mogrt.subprocess, "Popen", lambda cmd, **k: calls.append(cmd))
+    ae = "/Applications/Adobe After Effects 2027/Adobe After Effects 2027.app/Contents/MacOS/After Effects"
+    monkeypatch.setattr(config, "IS_WIN", False)
+    mogrt._launch_script(ae, tmp_path / "a.jsx", 60)
+    assert calls[0][0] == "osascript" and "-r" not in calls[0]  # the Mac app ignores -r
+    assert calls[0][-2:] == [ae.split("/Contents")[0], str(tmp_path / "a.jsx")]
+    monkeypatch.setattr(config, "IS_WIN", True)
+    mogrt._launch_script("AfterFX.exe", tmp_path / "a.jsx", 60)
+    assert calls[1][:2] == ["AfterFX.exe", "-r"]
+
+
+def test_after_effects_without_script_permission_is_explained_at_once(tmp_path, monkeypatch):
+    from claudio.motion import mogrt
+    prefs = tmp_path / "Library/Preferences/Adobe/After Effects"
+    for ver, v in (("26.5", 1), ("27.0", 0)):
+        (prefs / ver).mkdir(parents=True)
+        (prefs / ver / "Prefs.txt").write_text(f'["Main"]\r\t"Pref_SCRIPTING_FILE_NETWORK_SECURITY" = "{v}"\r')
+    monkeypatch.setattr(config, "IS_WIN", False)
+    monkeypatch.setattr(mogrt.Path, "home", lambda: tmp_path)
+    assert mogrt._scripts_may_write("/x/Adobe After Effects 2026.app") and not mogrt._scripts_may_write("/x/Adobe After Effects 2027.app")
+    monkeypatch.setenv("CLAUDIO_MOGRT_DIR", str(tmp_path / "m"))
+    monkeypatch.setattr(mogrt, "_find_afterfx", lambda: "/x/Adobe After Effects 2027.app")
+    monkeypatch.setattr(mogrt, "_ae_running", lambda: False)
+    monkeypatch.setattr(mogrt.subprocess, "Popen", lambda *a, **k: pytest.fail("não devia abrir o After Effects"))
+    assert "Permitir que scripts" in mogrt.build_mogrt_with_ae("social")["error"]
+
+
+def test_each_mogrt_caption_carries_its_own_text(tmp_path):
+    import zipfile
+    from claudio.motion import mogrt
+    loc = lambda s: {"strDB": [{"localeString": "pt_BR", "str": s}]}
+    names = {"Texto": "Sua legenda aqui", "Tempos": "0||2"}
+    definition = {
+        "capsuleID": "modelo",
+        "clientControls": [{"uiName": loc("Cor da caixa"), "value": [0, 0, 0, 1]}] + [{"uiName": loc(n), "value": loc(v)} for n, v in names.items()],
+        "sourceInfoLocalized": {"pt_BR": {"capsuleparams": {"capParams": [{"capPropUIName": "Cor da caixa", "capPropDefault": [0, 0, 0, 1]}] + [
+            {"capPropUIName": n, "capPropDefault": v, "textEditValue": v, "fontTextRunLength": [len(v)]} for n, v in names.items()]}}},
+    }
+    tpl = tmp_path / "modelo.mogrt"
+
+    def template(d):
+        with zipfile.ZipFile(tpl, "w") as z:
+            z.writestr("definition.json", json.dumps(d))
+            z.writestr("project.aegraphic", b"ae")
+            z.writestr("thumb.mp4", b"x" * 1000)
+
+    template(definition)
+    cues = [{"s": 0, "e": 1, "text": 'Ação & "R$ 5/10" 🎬'}, {"s": 1, "e": 2, "text": "dois"}]
+    plan = json.loads(Path(mogrt.build_mogrt_plan(cues, mogrt_path=tpl, out_plan=tmp_path / "seq.mogrt-plan.json")["plan"]).read_text(encoding="utf-8"))
+    ids = set()
+    for cue, block in zip(cues, plan["blocks"]):
+        with zipfile.ZipFile(block["mogrt"]) as z:
+            assert sorted(z.namelist()) == ["definition.json", "project.aegraphic"]
+            d = json.loads(z.read("definition.json"))
+        params = {p["capPropUIName"]: p for p in d["sourceInfoLocalized"]["pt_BR"]["capsuleparams"]["capParams"]}
+        assert params["Texto"]["textEditValue"] == cue["text"] == d["clientControls"][1]["value"]["strDB"][0]["str"]
+        assert params["Tempos"]["textEditValue"] == block["tempos"]
+        assert params["Cor da caixa"] == {"capPropUIName": "Cor da caixa", "capPropDefault": [0, 0, 0, 1]}
+        assert d["capsuleName"] == Path(block["mogrt"]).stem
+        ids.add(d["capsuleID"])
+    assert len(ids) == 2 and "modelo" not in ids
+    definition["sourceInfoLocalized"]["pt_BR"]["capsuleparams"]["capParams"].pop()
+    template(definition)
+    with pytest.raises(ValueError, match="Texto e Tempos"):
+        mogrt.build_mogrt_plan(cues, mogrt_path=tpl, out_plan=tmp_path / "b.json")

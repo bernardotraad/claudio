@@ -8,8 +8,12 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from claudio import config
 
@@ -271,6 +275,30 @@ def _ae_running() -> bool:
     return "AfterFX.exe" in r.stdout if config.IS_WIN else r.returncode == 0
 
 
+def _scripts_may_write(ae: str) -> bool:
+    """False only when After Effects' own preferences say scripts cannot write files (the factory setting)."""
+    base = Path(os.environ.get("APPDATA", "")) if config.IS_WIN else Path.home() / "Library/Preferences"
+    year = re.search(r"After Effects.*?20(\d\d)", ae)
+    for p in sorted((base / "Adobe/After Effects").glob(f"{year.group(1) if year else ''}*/*.txt")):
+        m = re.search(rb'"Pref_SCRIPTING_FILE_NETWORK_SECURITY"\s*=\s*"(\d)"', p.read_bytes())
+        if m:
+            return m.group(1) != b"0"
+    return True
+
+
+def _launch_script(ae: str, script: Path, timeout: int) -> subprocess.Popen[bytes]:
+    """Windows runs `AfterFX -r file`; the Mac app opens but ignores -r, so it is asked through its AppleScript command."""
+    if config.IS_WIN:
+        cmd = [ae, "-r", config.nle_path(script)]
+    else:
+        app = next((str(p) for p in Path(ae).parents if p.suffix == ".app"), ae)
+        cmd = ["osascript", "-e", "on run {appPath, scriptPath}", "-e", f"with timeout of {timeout} seconds",
+               "-e", f"using terms from application {json.dumps(app, ensure_ascii=False)}",
+               "-e", "tell application appPath to DoScriptFile scriptPath", "-e", "end using terms from",
+               "-e", "end timeout", "-e", "end run", app, str(script)]
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=config.NO_WINDOW)
+
+
 def template_name(spec: dict[str, Any], aspect: str) -> str:
     h = hashlib.sha1(json.dumps({**spec, "v": TPL_VERSION}, sort_keys=True).encode()).hexdigest()[:6]
     return f"Claudio legenda {spec['style']} {aspect_key(aspect)} {h}"
@@ -303,11 +331,17 @@ def build_mogrt_with_ae(
     if _ae_running():
         # The script starts a new project and quits: with the editor's project open that would throw work away
         return {"error": "O After Effects está aberto. Salve, feche o programa e peça de novo: criar o modelo fecha o projeto aberto.", "mogrt": config.nle_path(out)}
+    if not _scripts_may_write(ae):
+        return {
+            "error": "O After Effects não deixa scripts gravarem arquivos. Ligue em Ajustes > Scripts e expressões > "
+            "'Permitir que scripts gravem arquivos e acessem a rede', feche o programa e peça de novo.",
+            "mogrt": config.nle_path(out),
+        }
     out_dir = out.parent
     res_p = out_dir / f"_result_{int(time.time())}.json"
     script_p = out_dir / "_claudio_captions.jsx"
     script_p.write_text(generate_jsx([(out.stem, sp)], out_dir, res_p), encoding="utf-8")
-    subprocess.Popen([ae, "-r", config.nle_path(script_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _launch_script(ae, script_p, timeout)
     t0 = time.time()
     while time.time() - t0 < timeout and not res_p.is_file():
         time.sleep(1.5)
@@ -320,6 +354,54 @@ def build_mogrt_with_ae(
     return {"mogrt": config.nle_path(out), "cached": False, "name": out.stem, "ae": res.get("ae")}
 
 
+def _track_spacer() -> Path:
+    """Transparent still the plugin uses to open a new video track (Premiere only puts MOGRTs on existing ones)."""
+    p = config.cache_dir() / "mogrt" / "claudio_nova_trilha.png"
+    if not p.is_file():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (16, 16), (0, 0, 0, 0)).save(p)
+    return p
+
+
+def write_caption(template: Path, out: Path, text: str, tempos: str) -> None:
+    """Copy of the template that already carries one caption.
+
+    Premiere 27.0.1 accepts text written by a plugin and leaves the field blank, so the words go inside the file.
+    The value Premiere reads is `textEditValue`; the other spots repeat it. The preview video is left out (800 KB each).
+    """
+    new = {"Texto": text, "Tempos": tempos}
+    done = set()
+    with zipfile.ZipFile(template) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for entry in src.infolist():
+            if entry.filename == "thumb.mp4":
+                continue
+            data = src.read(entry)
+            if entry.filename == "definition.json":
+                d = json.loads(data)
+                # Premiere files the media by this id: the same id for another caption would reuse the first one
+                d["capsuleID"] = str(uuid.uuid5(uuid.NAMESPACE_URL, "\n".join((template.stem, out.stem, text, tempos))))
+                d["capsuleName"] = out.stem  # the clip name in the timeline
+                for x in d.get("capsuleNameLocalized", {}).get("strDB", []):
+                    x["str"] = out.stem
+                for control in d["clientControls"]:
+                    names = {x["str"] for x in control["uiName"]["strDB"]}
+                    for field in names & new.keys():
+                        for x in control["value"]["strDB"]:
+                            x["str"] = new[field]
+                for info in d["sourceInfoLocalized"].values():
+                    for param in info["capsuleparams"]["capParams"]:
+                        value = new.get(param["capPropUIName"])
+                        if value is not None:
+                            param["capPropDefault"] = param["textEditValue"] = value
+                            param["fontTextRunLength"] = [len(value.encode("utf-16-le")) // 2]
+                            done.add(param["capPropUIName"])
+                data = json.dumps(d, ensure_ascii=False).encode("utf-8")
+            dst.writestr(entry, data)
+    if done != new.keys():
+        out.unlink()
+        raise ValueError(f"O modelo {template.name} não tem os campos Texto e Tempos. Apague-o para o Cláudio criar de novo.")
+
+
 def build_mogrt_plan(
     cues: list[dict[str, Any]],
     *,
@@ -328,29 +410,43 @@ def build_mogrt_plan(
     out_plan: str | Path,
 ) -> dict[str, Any]:
     """Write a typed JSON placement plan consumed directly by our UXP plugin."""
+    p = Path(config.local_path(str(out_plan)))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    template = Path(config.local_path(str(mogrt_path)))
+    ready = template.is_file()
+    folder = p.parent / p.stem.replace(".", "_")
+    if ready:
+        folder.mkdir(exist_ok=True)
     blocks = []
-    for c in cues:
+    for i, c in enumerate(cues, 1):
         toks = c["text"].split()
         dur = max(0.2, float(c["e"]) - float(c["s"]))
         step = dur / max(len(toks), 1)
         rel_times = [round(i * step, 3) for i in range(len(toks))]
+        tempos = ",".join(str(t) for t in rel_times) + f"||{dur:.3f}"
+        own = {}
+        if ready:
+            label = re.sub(r"[^\w &-]", "", c["text"])[:40].strip()
+            f = folder / f"{i:03d} {label}.mogrt"
+            write_caption(template, f, c["text"], tempos)
+            own = {"mogrt": config.nle_path(f)}
         blocks.append({
+            **own,
             "start": round(float(c["s"]), 3),
             "end": round(float(c["e"]), 3),
             "text": c["text"],
-            "tempos": ",".join(str(t) for t in rel_times) + f"||{dur:.3f}",
+            "tempos": tempos,
         })
     plan = {
         "kind": "mogrt_plan",
         "version": TPL_VERSION,
         "style": style,
         "mogrt": config.nle_path(mogrt_path),
+        "spacer": config.nle_path(_track_spacer()),
         "texto_control": "Texto",
         "tempos_control": "Tempos",
         "blocks": blocks,
     }
-    p = Path(config.local_path(str(out_plan)))
-    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     return {
         "plan": config.nle_path(p),

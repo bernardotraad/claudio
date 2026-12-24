@@ -196,7 +196,7 @@
             catch (e1) { results.push({ name: job.name, ok: false, error: 'montagem: ' + e1.toString() + ' (linha ' + e1.line + ')' }); }
         }
         app.project.save(new File(CLAUDIO_OUT + '/_claudio_captions.aep'));
-        try { app.endSuppressDialogs(false); } catch (eS) {}
+        // Dialogs stay suppressed: fonts outside Adobe Fonts (Montserrat) raise a warning that waits for a click
         var TK = ['Main Pref Section v2', 'Pref_MOGRT_EXPORT_TYPEKIT_FONTS'], tkBefore = null;
         try { tkBefore = app.preferences.getPrefAsBool(TK[0], TK[1]); app.preferences.savePrefAsBool(TK[0], TK[1], false); } catch (eT) {}
         for (var j = 0; j < built.length; j++) {

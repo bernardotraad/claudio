@@ -1,6 +1,6 @@
 {
   "name": "claudio-uxp-premiere",
-  "version": "2.2.4",
+  "version": "2.2.8",
   "private": true,
   "scripts": {
     "build": "node build.mjs",

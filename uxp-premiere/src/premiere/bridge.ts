@@ -585,55 +585,66 @@ export class PremiereBridge {
     };
   }
 
-  async placeMogrts(plan: { style: string; mogrt: string; blocks: Array<{ start: number; end: number; text: string; tempos: string }> }): Promise<{ ok: boolean; placed: number; imported?: boolean; track?: string; note?: string }> {
+  async placeMogrts(plan: { style: string; mogrt: string; spacer?: string; blocks: Array<{ mogrt?: string; start: number; end: number; text: string; tempos: string }> }): Promise<{ ok: boolean; placed: number; imported?: boolean; track?: string; note?: string }> {
     const ppro = this.ensurePpro();
     const project = await ppro.Project.getActiveProject();
     const seq = await project?.getActiveSequence();
     if (!project || !seq) throw new Error("Abra uma sequência ativa para aplicar MOGRTs.");
-    const newVideoTrackIndex = Number(await seq.getVideoTrackCount());
     const editor = ppro.SequenceEditor?.getEditor ? await ppro.SequenceEditor.getEditor(seq) : null;
     if (typeof editor?.insertMogrtFromPath !== "function") {
-      await this.ensureImported(project, plan.mogrt);
-      return { ok: false, placed: 0, imported: true, note: "Template importado no bin, mas este Premiere não deixa o plugin colocar MOGRTs na timeline." };
+      return { ok: false, placed: 0, note: `Este Premiere não deixa o plugin colocar MOGRTs na timeline. Arraste o arquivo para ela: ${plan.mogrt}` };
     }
+    // Each caption is its own file with the text inside: a plugin that writes the text field leaves it blank (Premiere 27.0.1)
+    if (!plan.blocks?.length || plan.blocks.some((b) => !b.mogrt)) {
+      return { ok: false, placed: 0, note: "Este plano de legendas não tem os arquivos prontos (o modelo do After Effects ainda não existia, ou o plano é de uma versão antiga). Gere as legendas MOGRT de novo; nada foi colocado." };
+    }
+    const newVideoTrackIndex = await this.topEmptyVideoTrack(project, seq, editor, plan.spacer);
+    const others = async () => ((await this.timelineSignature(project, seq)) ?? "").split("|").filter((x) => /^(video|audio)\d+:/.test(x) && !x.startsWith(`video${newVideoTrackIndex}:`)).join("|");
+    const before = await others();
     let placed = 0;
     let filled = 0;
     const problems: string[] = [];
+    const waiting: Array<{ item: any; blk: { start: number; text: string } }> = [];
     for (const blk of plan.blocks || []) {
       try {
         const startTick = await ppro.TickTime.createWithSeconds(blk.start);
         const endTick = await ppro.TickTime.createWithSeconds(blk.end);
         let items: any[] = [];
         project.lockedAccess
-          ? project.lockedAccess(() => { items = Array.from(editor.insertMogrtFromPath(plan.mogrt, startTick, newVideoTrackIndex, 0) || []); })
-          : (items = Array.from(editor.insertMogrtFromPath(plan.mogrt, startTick, newVideoTrackIndex, 0) || []));
+          ? project.lockedAccess(() => { items = Array.from(editor.insertMogrtFromPath(blk.mogrt, startTick, newVideoTrackIndex, 0) || []); })
+          : (items = Array.from(editor.insertMogrtFromPath(blk.mogrt, startTick, newVideoTrackIndex, 0) || []));
         if (!items.length) throw new Error("o Premiere não devolveu o clipe");
         placed++;
         const item = items[0];
-        const texts: Array<[any, string]> = [];
-        for (const comp of await this.getComponents(item)) {
-          for (const p of await this.getComponentParams(comp)) {
-            const names = await this.paramNamesOf(p);
-            if (names.some((n) => /^(Texto|Text|Source Text|Texto de origem)$/i.test(n))) texts.push([p, blk.text]);
-            else if (names.some((n) => /^Tempos$/i.test(n))) texts.push([p, blk.tempos]);
-          }
+        if (item.createSetEndAction) {
+          this.runTransaction(project, "Cláudio: Duração da legenda MOGRT", (compound: any) => compound.addAction(item.createSetEndAction(endTick)));
         }
-        this.runTransaction(project, "Cláudio: Legenda MOGRT", (compound: any) => {
-          if (item.createSetEndAction) compound.addAction(item.createSetEndAction(endTick));
-          for (const [p, value] of texts) compound.addAction(p.createSetValueAction(p.createKeyframe(value), true));
-        });
-        if (texts.length > 0) filled++;
+        waiting.push({ item, blk });
       } catch (err: any) {
         problems.push(`${Number(blk.start).toFixed(2)}s: ${err?.message || err}`);
       }
     }
+    // Read back only after every block is in: Premiere loads a template's fields a moment after inserting it
+    let tries = 40;
+    const canRead = typeof ppro.MogrtText !== "undefined"; // Premiere 27+
+    for (const { item, blk } of canRead ? waiting : []) {
+      try {
+        await this.checkMogrtText(item, blk.text, tries);
+        filled++;
+      } catch (err: any) {
+        tries = 3; // already waited 10 s once: do not repeat it for every caption
+        problems.push(`${Number(blk.start).toFixed(2)}s: ${err?.message || err}`);
+      }
+    }
+    if ((await others()) !== before) problems.unshift("clipes de outras trilhas mudaram de lugar: desfaça com Ctrl+Z / Cmd+Z");
     const total = (plan.blocks || []).length;
-    const ok = placed > 0 && placed === total && filled === placed && problems.length === 0;
+    const ok = placed > 0 && placed === total && (filled === placed || !canRead) && problems.length === 0;
     return {
       ok,
       placed,
       track: `V${newVideoTrackIndex + 1}`,
-      ...(ok ? {} : { note: `${placed}/${total} blocos colocados, ${filled} com o texto preenchido.${problems.length ? ` ${problems.slice(0, 3).join("; ")}` : ""}` }),
+      ...(ok && !canRead ? { note: "Este Premiere não deixa o plugin ler o texto das legendas: confira na tela." } : {}),
+      ...(ok ? {} : { note: `${placed}/${total} blocos colocados, ${filled} com o texto conferido.${problems.length ? ` ${problems.slice(0, 3).join("; ")}` : ""}` }),
     };
   }
 
@@ -1466,6 +1477,45 @@ export class PremiereBridge {
       }
     }
     return Math.max(from, count);
+  }
+
+  /** Wait for the placed caption to load and make sure it carries the text we asked for. */
+  private async checkMogrtText(item: any, text: string, tries: number): Promise<void> {
+    let seen: string | undefined;
+    for (let attempt = 0; attempt < tries; attempt++) {
+      if (attempt > 0) await new Promise((done) => setTimeout(done, 250));
+      const param = await this.findComponentParam(item, /./, /^Texto$/);
+      const value = await Promise.resolve(param?.getStartValue()).catch(() => null);
+      if (typeof value?.getText === "function") seen = value.getText();
+      if (seen === text) return;
+    }
+    throw new Error(seen === undefined ? "a legenda não carregou no Premiere" : `a legenda ficou com outro texto ("${seen}")`);
+  }
+
+  /**
+   * Empty video track above every clip. insertMogrtFromPath answers "Invalid parameter" for a track that does not exist
+   * yet (createOverwriteItemAction creates it), so a tiny transparent still opens the track and is removed right after.
+   */
+  private async topEmptyVideoTrack(project: any, seq: any, editor: any, spacer?: string): Promise<number> {
+    const count = Number(await seq.getVideoTrackCount());
+    let top = count;
+    while (top > 0 && (await this.getTrackItems(seq, "video", top - 1)).length === 0) top--;
+    if (top < count) return top;
+    if (!spacer) throw new Error("Todas as trilhas de vídeo têm clipes. Crie uma trilha vazia no topo e tente de novo.");
+    const ppro = this.ensurePpro();
+    const { item } = await this.ensureImported(project, spacer);
+    const at = await ppro.TickTime.createWithSeconds(0);
+    this.runTransaction(project, "Cláudio: Criar trilha para legendas", (compound: any) => {
+      compound.addAction(editor.createOverwriteItemAction(item, at, top, 0));
+    });
+    if (Number(await seq.getVideoTrackCount()) <= top) throw new Error("O Premiere não criou a trilha nova para as legendas.");
+    for (const it of await this.getTrackItems(seq, "video", top)) {
+      this.runTransaction(project, "Cláudio: Limpar trilha das legendas", (compound: any) => {
+        const sel = this.createSingleItemSelection(it); // Premiere refuses selections made outside the transaction
+        compound.addAction(editor.createRemoveItemsAction(sel, false, ppro.Constants?.MediaType?.VIDEO ?? ppro.Constants?.MediaType?.ANY ?? 0, false));
+      });
+    }
+    return top;
   }
 
   private async countClipsInSequence(seq: any): Promise<number> {
